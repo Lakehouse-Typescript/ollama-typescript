@@ -2,6 +2,14 @@
   "name": "ollama-typescript",
   "version": "0.1.0",
   "description": "Run GGUF language and embedding models locally with a TypeScript CPU engine, HTTP server, CLI and streaming client.",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Lakehouse-Typescript/ollama-typescript.git"
+  },
+  "homepage": "https://github.com/Lakehouse-Typescript/ollama-typescript#readme",
+  "bugs": { "url": "https://github.com/Lakehouse-Typescript/ollama-typescript/issues" },
+  "keywords": ["typescript", "ollama", "gguf", "llm", "inference", "embeddings", "streaming"],
   "type": "module",
   "engines": { "node": ">=22.15" },
   "exports": {

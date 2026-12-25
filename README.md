@@ -5,31 +5,27 @@ and TypeScript. The package includes a local HTTP server, a command line, a
 streaming client, and a GGUF inference engine. Node.js supplies the runtime
 dependencies.
 
-[Quick start](#quick-start) · [Client](#stream-a-reply) · [Structured output](#generate-structured-json) · [Tools](#request-a-function-call) · [Local models](#create-a-model) · [Compatibility](FEATURES.md)
+[Quick start](#quick-start) · [Client](#stream-a-reply) · [Structured output](#generate-structured-json) · [Tools](#request-a-function-call) · [Local models](#create-a-model) · [Compatibility](FEATURES.md) · [Apache 2.0](LICENSE)
 
 ## Quick start
 
-From a checkout, build the package and start the server.
+Install the CLI and library in your project and start the local server.
 
 ```sh
-npm ci
-npm run build
-npm start
+npm install ollama-typescript
+npx ollama-ts serve
 ```
 
 In another terminal in the same directory, run a small chat model. The first
 run downloads and verifies the model from the public Ollama registry.
 
 ```sh
-node dist/cli.js run smollm2:135m --temperature 0 --num-predict 24 "What is the capital of France?"
+npx ollama-ts run smollm2:135m --temperature 0 --num-predict 24 "What is the capital of France?"
 ```
 
-Run `node dist/cli.js run smollm2:135m` to start an interactive chat. Use
+Run `npx ollama-ts run smollm2:135m` to start an interactive chat. Use
 `/clear` for a fresh conversation and `/bye` to exit. Pipe text into `run` for
 a single reply. Use `--raw` to supply the complete prompt.
-
-For a local CLI installation, run `npm pack` and then
-`npm install -g ./ollama-typescript-0.1.0.tgz`. The executable is `ollama-ts`.
 
 | Model | Download | Decoded weights | Use |
 | --- | ---: | ---: | --- |
@@ -43,8 +39,7 @@ replies work well on a CPU.
 
 ## Stream a reply
 
-Run `node examples/chat.mjs` after the quick start. From another project,
-install the local tarball and import the client as follows.
+Run `node node_modules/ollama-typescript/examples/chat.mjs` after the quick start. To use the client in an application, import it from `ollama-typescript/client`.
 
 ```ts
 import { Ollama } from 'ollama-typescript/client';
@@ -71,8 +66,8 @@ Use a JSON Schema to constrain the model as it generates each token.
 The example limits the capital to three candidate cities.
 
 ```sh
-node dist/cli.js run smollm2:135m --temperature 0 --format examples/capital.schema.json "Return JSON with the capital of France."
-node examples/structured.mjs
+npx ollama-ts run smollm2:135m --temperature 0 --format node_modules/ollama-typescript/examples/capital.schema.json "Return JSON with the capital of France."
+node node_modules/ollama-typescript/examples/structured.mjs
 ```
 
 The CLI also accepts `--format json` for a free-form object or array. In the
@@ -83,7 +78,7 @@ prints each token's log probability. Set `logprobs: true` and
 
 ## Request a function call
 
-Run `node examples/tools.mjs` to let the model select arguments for a
+Run `node node_modules/ollama-typescript/examples/tools.mjs` to let the model select arguments for a
 weather lookup. The [example](examples/tools.mjs) uses sample data and
 sends the lookup result back to the model for a structured summary. It
 checks both fields against the observation before presenting the summary.
@@ -96,9 +91,9 @@ for a mandatory call or use the default `'auto'` for a call or direct answer.
 ## Compute embeddings
 
 ```sh
-node dist/cli.js pull all-minilm
-node dist/cli.js embed all-minilm "A cat sleeps on the sofa."
-node examples/similarity.mjs
+npx ollama-ts pull all-minilm
+npx ollama-ts embed all-minilm "A cat sleeps on the sofa."
+node node_modules/ollama-typescript/examples/similarity.mjs
 ```
 
 `embed` accepts one string or an array and returns unit vectors in input order.
@@ -116,10 +111,10 @@ PARAMETER num_predict 40
 ```
 
 ```sh
-node dist/cli.js create concise -f Modelfile
-node dist/cli.js run concise "How does a compass work?"
-node dist/cli.js show concise
-node dist/cli.js stop concise
+npx ollama-ts create concise -f Modelfile
+npx ollama-ts run concise "How does a compass work?"
+npx ollama-ts show concise
+npx ollama-ts stop concise
 ```
 
 For local weights, use `FROM ./model.gguf` with a supported GGUF file.
