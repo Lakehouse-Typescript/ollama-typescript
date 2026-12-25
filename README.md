@@ -164,9 +164,12 @@ normalized embedding coordinates, semantic similarity, streaming, unloading, sch
 and tool requests.
 
 The benchmark uses the same model store as the model suite. Run it with a
-cached model and a thread count from 1 to 32. It reports load time and
-medians from five warm runs, varying the first token on each run. Compare
-one and four threads on the same machine to choose a setting.
+cached model and a thread count from 1 to 32. An optional third argument
+sets the prompt length in tokens, as in `npm run bench -- all-minilm 4 193`.
+The benchmark reports load time, peak process memory, and medians from
+five warm runs. Each run measures a fresh prompt followed by an identical
+retry, including up to five decode steps for language models. Compare one
+and four threads on the same machine to choose a setting.
 
 See [FEATURES.md](FEATURES.md) for supported endpoints, model layouts, and
 runtime limits.

@@ -21,15 +21,21 @@ const halves = Float32Array.from({ length: 65536 }, (_, i) => {
   return i & 32768 ? -value : value;
 });
 
-export function decode(data: Buffer, type: number, shared = false) {
+export function allocateWeights(length: number, shared: boolean) {
+  return shared ? new Float32Array(new SharedArrayBuffer(length * 4)) : new Float32Array(length);
+}
+
+export function decode(data: Buffer, type: number, destination: Float32Array | boolean = false) {
   const layout = layouts.get(type);
   if (!layout || data.length % layout[1]) throw Error('Invalid weight block');
   const [block, stride] = layout;
   const length = (data.length / stride) * block;
-  const out = shared ? new Float32Array(new SharedArrayBuffer(length * 4)) : new Float32Array(length);
+  const out = typeof destination === 'boolean' ? allocateWeights(length, destination) : destination;
+  if (out.length !== length) throw Error('Invalid weight destination length');
   // Keep the common dense formats out of the quantized block dispatch loop.
   if (type === 1) {
-    for (let i = 0, p = 0; i < length; i++, p += 2) out[i] = halves[data[p] | (data[p + 1] << 8)];
+    const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+    for (let i = 0; i < length; i++) out[i] = halves[view.getUint16(i * 2, true)];
     return out;
   }
   if (type === 0) {
@@ -38,7 +44,7 @@ export function decode(data: Buffer, type: number, shared = false) {
     return out;
   }
   const signed = new Int8Array(data.buffer, data.byteOffset, data.byteLength);
-  const bits = new Uint32Array(out.buffer);
+  const bits = new Uint32Array(out.buffer, out.byteOffset, out.length);
   const half = (p: number) => halves[data[p] | (data[p + 1] << 8)];
   for (let p = 0, i = 0; p < data.length; p += stride, i += block) {
     if (type === 30) {

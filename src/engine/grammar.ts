@@ -373,7 +373,7 @@ function consume(s: State, bytes: Uint8Array): State | undefined {
 }
 export class JsonConstraint {
   private state: State;
-  private first = new Map<number, State | undefined>();
+  private first: (State | false | undefined)[] = [];
   constructor(format: OutputFormat) {
     this.state = (format === 'json' ? choice(freeObject(anyValue), array(anyValue)) : compile(format))(
       end,
@@ -385,17 +385,21 @@ export class JsonConstraint {
   get finished() {
     return this.state === end;
   }
+  private transition(byte: number) {
+    return (this.first[byte] ??= this.state.next(byte) ?? false);
+  }
+  canStart(byte: number) {
+    return !!this.transition(byte);
+  }
   accepts(bytes: Uint8Array) {
     if (!bytes.length) return false;
-    const b = bytes[0];
-    if (!this.first.has(b)) this.first.set(b, this.state.next(b));
-    const next = this.first.get(b);
+    const next = this.transition(bytes[0]);
     return !!next && (bytes.length === 1 || !!consume(next, bytes.subarray(1)));
   }
   advance(bytes: Uint8Array) {
     const next = consume(this.state, bytes);
     if (!next) throw Error('Token violates JSON constraint');
     this.state = next;
-    this.first.clear();
+    this.first.length = 0;
   }
 }

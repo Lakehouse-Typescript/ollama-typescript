@@ -55,13 +55,41 @@ function random(seed?: number) {
   };
 }
 
+type Selection = number[] | ((id: number) => boolean);
+
+function allowedTokens(tokenizer: LanguageModel['tokenizer'], constraint: JsonConstraint): Selection {
+  const { first, groups } = tokenizer.tokenPrefixes();
+  function allowed(id: number) {
+    const byte = first[id];
+    if (byte === 256) return constraint.complete && tokenizer.end.has(id);
+    return constraint.canStart(byte) && constraint.accepts(tokenizer.tokenBytes(id));
+  }
+  // Prefer dense projection for open strings or any other broad prefix set.
+  const limit = Math.floor(first.length / 32);
+  const ids: number[] = [];
+  for (let b = 0; b < groups.length; b++) {
+    const group = groups[b];
+    if (!group.length || !constraint.canStart(b)) continue;
+    if (ids.length + group.length > limit) return allowed;
+    for (const id of group) ids.push(id);
+  }
+  if (constraint.complete) {
+    for (const id of tokenizer.end) if (id >= 0 && id < first.length) ids.push(id);
+  }
+  // Preserve the vocabulary's tie order for greedy and seeded sampling.
+  return ids.filter(allowed).sort((a, b) => a - b);
+}
+
 export function sample(
   logits: Float32Array,
   history: number[],
   opts: Options,
   rng: () => number,
-  allowed?: (id: number) => boolean,
+  selection?: Selection,
 ) {
+  const allowed = typeof selection === 'function' ? selection : undefined;
+  const candidates = Array.isArray(selection) ? selection : undefined;
+  const length = candidates?.length ?? logits.length;
   const {
     temperature = 0.8,
     top_k = 40,
@@ -88,7 +116,8 @@ export function sample(
   }
   if (temperature === 0 || top_k === 1) {
     let best = -1;
-    for (let i = 0; i < logits.length; i++) {
+    for (let j = 0; j < length; j++) {
+      const i = candidates ? candidates[j] : j;
       if ((best < 0 || logits[i] > logits[best]) && (!allowed || allowed(i))) best = i;
     }
     if (best < 0 || !Number.isFinite(logits[best])) throw Error('No valid next token');
@@ -97,7 +126,8 @@ export function sample(
   // Most requests only need a few dozen candidates out of a large vocabulary.
   const order: number[] = [];
   if (top_k > 0 && top_k <= 256) {
-    for (let i = 0; i < logits.length; i++) {
+    for (let j = 0; j < length; j++) {
+      const i = candidates ? candidates[j] : j;
       if (order.length === top_k && logits[i] <= logits[order[top_k - 1]]) continue;
       if (allowed && !allowed(i)) continue;
       let pos = order.length;
@@ -106,7 +136,10 @@ export function sample(
       if (order.length > top_k) order.pop();
     }
   } else {
-    for (let i = 0; i < logits.length; i++) if (!allowed || allowed(i)) order.push(i);
+    for (let j = 0; j < length; j++) {
+      const i = candidates ? candidates[j] : j;
+      if (!allowed || allowed(i)) order.push(i);
+    }
     order.sort((a, b) => logits[b] - logits[a]);
   }
   const best = order[0];
@@ -234,7 +267,10 @@ export function* generateParts(
   const requested = options.num_predict ?? 128;
   const count = Math.min(requested < 0 ? limit : requested, limit - ids.length);
   const start = process.hrtime.bigint();
-  let logits = model.logits(ids, check);
+  let selection = constraint && allowedTokens(tokenizer, constraint);
+  // Reported probabilities always use the full, unmasked distribution.
+  const projectedRows = () => (!logprobs && Array.isArray(selection) ? selection : undefined);
+  let logits = model.logits(ids, check, projectedRows());
   const promptTime = process.hrtime.bigint();
   const prompt_eval_count = ids.length;
   let eval_count = 0,
@@ -252,15 +288,9 @@ export function* generateParts(
     }
     return { text, logprobs: rows };
   }
-  const allowed = constraint
-    ? (id: number) =>
-        tokenizer.end.has(id)
-          ? constraint.complete
-          : !tokenizer.isSpecial(id) && constraint.accepts(tokenizer.tokenBytes(id))
-    : undefined;
   for (let i = 0; i < count; i++) {
     check();
-    const id = sample(logprobs ? logits.slice() : logits, ids, options, rng, allowed);
+    const id = sample(logprobs ? logits.slice() : logits, ids, options, rng, selection);
     eval_count++;
     if (tokenizer.end.has(id)) {
       stopped = true;
@@ -277,7 +307,10 @@ export function* generateParts(
       stopped = true;
       break;
     }
-    if (i + 1 < count) logits = model.next(id, check);
+    if (i + 1 < count) {
+      if (constraint) selection = allowedTokens(tokenizer, constraint);
+      logits = model.next(id, check, projectedRows());
+    }
   }
   if (constraint && !constraint.complete)
     throw Error('JSON output incomplete. Increase num_predict or num_ctx.');

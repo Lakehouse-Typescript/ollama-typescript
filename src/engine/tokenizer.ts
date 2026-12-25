@@ -19,6 +19,7 @@ export class Tokenizer {
   private readonly pre: string;
   private readonly cache: Uint8Array[] = [];
   private readonly specialIds = new Set<number>();
+  private prefixes?: { first: Uint16Array; groups: number[][] };
   private readonly ranks = new Map<string, number>();
   private readonly specials: RegExp | undefined;
   private readonly addBos: boolean;
@@ -94,6 +95,27 @@ export class Tokenizer {
 
   isSpecial(id: number) {
     return this.specialIds.has(id);
+  }
+
+  // Index only the leading byte. Most candidates in a structural JSON
+  // state can be excluded before allocating or decoding the whole token.
+  tokenPrefixes() {
+    if (!this.prefixes) {
+      const first = new Uint16Array(this.tokens.length);
+      const groups: number[][] = Array.from({ length: 256 }, () => []);
+      for (let id = 0; id < this.tokens.length; id++) {
+        const text = this.tokens[id];
+        if (!text || this.isSpecial(id) || this.end.has(id)) {
+          first[id] = 256;
+          continue;
+        }
+        const b = byte.get(text[0]) ?? 63;
+        first[id] = b;
+        groups[b].push(id);
+      }
+      this.prefixes = { first, groups };
+    }
+    return this.prefixes;
   }
 
   tokenBytes(id: number) {

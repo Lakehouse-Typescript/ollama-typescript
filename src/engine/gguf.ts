@@ -1,5 +1,6 @@
 import { closeSync, fstatSync, openSync, readSync } from 'node:fs';
-import { decode, layouts } from './weights.js';
+import { endianness } from 'node:os';
+import { allocateWeights, decode, layouts } from './weights.js';
 
 type Scalar = number | boolean | string;
 export type Metadata = Record<string, Scalar | Scalar[]>;
@@ -22,7 +23,11 @@ function bounded(n: number, max: number, label: string) {
 }
 
 function read(fd: number, start: number, length: number) {
-  const data = Buffer.allocUnsafe(length);
+  return readInto(fd, start, Buffer.allocUnsafe(length));
+}
+
+function readInto(fd: number, start: number, data: Buffer) {
+  const length = data.length;
   let pos = 0;
   while (pos < length) {
     const count = readSync(fd, data, pos, length - pos, start + pos);
@@ -153,8 +158,24 @@ export function loadWeights(path: string, maxBytes: number, shared = false) {
     const { metadata, tensors, parameters } = header(fd);
     if (parameters * 4 > maxBytes) throw Error('Model exceeds the decoded weight memory limit');
     const weights = new Map<string, Float32Array>();
+    // Reuse one staging buffer across tensors. Each chunk ends on a GGML
+    // block boundary, even for formats with a non-power-of-two stride.
+    const scratch = Buffer.allocUnsafe(Math.min(1024 ** 2, parameters * 4));
     for (const t of tensors.values()) {
-      weights.set(t.name, decode(read(fd, t.offset, t.bytes), t.type, shared));
+      const [block, stride] = layouts.get(t.type)!;
+      const output = allocateWeights((t.bytes / stride) * block, shared);
+      if (t.type === 0 && endianness() === 'LE') {
+        readInto(fd, t.offset, Buffer.from(output.buffer));
+      } else {
+        const chunk = Math.floor(scratch.length / stride) * stride;
+        for (let at = 0; at < t.bytes; at += chunk) {
+          const bytes = Math.min(chunk, t.bytes - at);
+          const data = readInto(fd, t.offset + at, scratch.subarray(0, bytes));
+          const first = (at / stride) * block;
+          decode(data, t.type, output.subarray(first, first + (bytes / stride) * block));
+        }
+      }
+      weights.set(t.name, output);
     }
     function get(name: string, cols: number, rows = 1) {
       const t = tensors.get(name);

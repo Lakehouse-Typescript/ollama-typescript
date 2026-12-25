@@ -7,9 +7,10 @@ export function validateThreads(threads: number) {
   return threads;
 }
 
+export const encoderBatchSize = 128;
 // Keep dispatch overhead small relative to the work in each tile.
 const tileWeights = 64 * 1024;
-const minimumWork = 4 * tileWeights;
+const minimumWork = 2 * tileWeights;
 
 // One synchronous projection at a time per model. Weights are immutable and
 // each claimed tile owns disjoint output rows until it signals completion.
@@ -21,6 +22,7 @@ const enum Field {
   Bias,
   Columns,
   Batch,
+  HasSingles,
   Tile,
 }
 interface SharedJob {
@@ -28,6 +30,7 @@ interface SharedJob {
   weights: Vector[];
   input: Vector;
   output: Vector;
+  singles: Uint8Array;
 }
 
 function vectors(data: Vector, width: number, count: number) {
@@ -60,7 +63,15 @@ function compute(job: SharedJob) {
       ys = vectors(output, rows, control[Field.Batch]);
     }
     const size = control[Field.Tile];
-    projectRows(w, xs, weights[control[Field.Bias]], ys, tile * size, Math.min(rows, (tile + 1) * size));
+    projectRows(
+      w,
+      xs,
+      weights[control[Field.Bias]],
+      ys,
+      tile * size,
+      Math.min(rows, (tile + 1) * size),
+      control[Field.HasSingles] ? job.singles : undefined,
+    );
     if (Atomics.sub(control, Field.Pending, 1) === 1) {
       Atomics.notify(control, Field.Pending);
       return;
@@ -89,7 +100,8 @@ export function createProjector(weights: Vector[], threads: number) {
   const control = new Int32Array(new SharedArrayBuffer((Field.Tile + 1) * Int32Array.BYTES_PER_ELEMENT));
   const input = new Float32Array(new SharedArrayBuffer(1024 ** 2));
   const output = new Float32Array(new SharedArrayBuffer(1024 ** 2));
-  const job = { weights, control, input, output };
+  const singles = new Uint8Array(new SharedArrayBuffer(encoderBatchSize));
+  const job = { weights, control, input, output, singles };
   try {
     for (let i = 1; i < threads; i++) {
       const worker = new Worker(new URL('./projection-worker.js', import.meta.url), {
@@ -103,7 +115,7 @@ export function createProjector(weights: Vector[], threads: number) {
   } catch {
     close();
   }
-  function project(w: Vector, xs: Vector[], bias?: Vector) {
+  function project(w: Vector, xs: Vector[], bias?: Vector, tails?: Uint8Array): Vector[] {
     const cols = xs[0].length,
       rows = w.length / cols,
       count = xs.length;
@@ -111,16 +123,31 @@ export function createProjector(weights: Vector[], threads: number) {
       !workers.length ||
       w.length <= tileWeights ||
       w.length * count < minimumWork ||
-      cols * count > input.length ||
-      rows * count > output.length
+      (tails && count > singles.length)
     )
-      return projectBatch(w, xs, bias);
-    const size = Math.max(1, Math.ceil(tileWeights / cols));
+      return projectBatch(w, xs, bias, tails);
+    if (cols * count > input.length || rows * count > output.length) {
+      // Long encoder inputs can exceed the staging buffers. Split between
+      // groups of four so the tail uses the same arithmetic as a single batch.
+      const capacity = Math.floor(Math.min(input.length / cols, output.length / rows) / 4) * 4;
+      if (!capacity || tails) return projectBatch(w, xs, bias, tails);
+      const outputs: Vector[] = [];
+      for (let i = 0; i < count; i += capacity)
+        outputs.push(...project(w, xs.slice(i, i + capacity), bias));
+      return outputs;
+    }
+    // Give every thread a share of short, wide projections. Even row
+    // boundaries also keep the paired dot-product loop on its fast path.
+    const target = count >= 4 ? tileWeights / 3 : tileWeights;
+    const waves = Math.max(1, Math.round(w.length / (target * threads)));
+    const size = 2 * Math.ceil(rows / (2 * waves * threads));
     const tiles = Math.ceil(rows / size);
     for (let i = 0; i < count; i++) input.set(xs[i], i * cols);
     control[Field.Matrix] = indices.get(w)!;
     control[Field.Bias] = bias ? indices.get(bias)! : -1;
     control[Field.Columns] = cols;
+    if (tails) singles.set(tails);
+    control[Field.HasSingles] = tails ? 1 : 0;
     control[Field.Batch] = count;
     control[Field.Tile] = size;
     // Publish only after the descriptor and inputs are ready. The caller
@@ -136,7 +163,7 @@ export function createProjector(weights: Vector[], threads: number) {
       // An interrupted helper must never strand the synchronous caller.
       if (Atomics.wait(control, Field.Pending, left, 2000) === 'timed-out') {
         close();
-        return projectBatch(w, xs, bias);
+        return projectBatch(w, xs, bias, tails);
       }
     }
     return xs.map((_, i) => output.slice(i * rows, (i + 1) * rows));

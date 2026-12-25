@@ -5,6 +5,13 @@ export function linear(w: Vector, x: Vector, b?: Vector): Vector {
   linearRows(w, x, b, y, 0, y.length);
   return y;
 }
+// Use the same dot products as a full projection for a narrow grammar.
+export function selectedLogits(w: Vector, x: Vector, ids: readonly number[]) {
+  const out = new Float32Array(w.length / x.length).fill(-Infinity);
+  for (const id of ids) linearRows(w, x, undefined, out, id, id + 1);
+  return out;
+}
+
 function linearRows(
   w: Vector,
   x: Vector,
@@ -14,21 +21,39 @@ function linearRows(
   last: number,
 ) {
   const n = x.length;
-  for (let i = first, p = first * n; i < last; i++) {
-    let a = 0,
-      c = 0,
-      d = 0,
-      e = 0;
-    const start = p,
-      end = p + n;
-    for (; p + 3 < end; p += 4) {
-      a += w[p] * x[p - start];
-      c += w[p + 1] * x[p - start + 1];
-      d += w[p + 2] * x[p - start + 2];
-      e += w[p + 3] * x[p - start + 3];
+  // Reuse each input load for two rows. Keep the four independent sums
+  // and their reduction order so single-token results remain bit-identical.
+  for (let i = first, p = first * n; i < last; i += 2, p += 2 * n) {
+    const q = i + 1 < last ? p + n : p;
+    let a0 = 0,
+      a1 = 0,
+      a2 = 0,
+      a3 = 0;
+    let b0 = 0,
+      b1 = 0,
+      b2 = 0,
+      b3 = 0;
+    let j = 0;
+    for (; j + 3 < n; j += 4) {
+      const v0 = x[j],
+        v1 = x[j + 1],
+        v2 = x[j + 2],
+        v3 = x[j + 3];
+      a0 += w[p + j] * v0;
+      a1 += w[p + j + 1] * v1;
+      a2 += w[p + j + 2] * v2;
+      a3 += w[p + j + 3] * v3;
+      b0 += w[q + j] * v0;
+      b1 += w[q + j + 1] * v1;
+      b2 += w[q + j + 2] * v2;
+      b3 += w[q + j + 3] * v3;
     }
-    for (; p < end; p++) a += w[p] * x[p - start];
-    y[i] = a + c + d + e + (b?.[i] ?? 0);
+    for (; j < n; j++) {
+      a0 += w[p + j] * x[j];
+      b0 += w[q + j] * x[j];
+    }
+    y[i] = a0 + a1 + a2 + a3 + (b?.[i] ?? 0);
+    if (i + 1 < last) y[i + 1] = b0 + b1 + b2 + b3 + (b?.[i + 1] ?? 0);
   }
 }
 export function residual(x: Vector, y: Vector) {
@@ -64,25 +89,54 @@ export function attention(q: Vector, keys: Vector[], values: Vector[], headSize:
     let max = -Infinity,
       sum = 0;
     for (let p = 0; p < keys.length; p++) {
-      let dot = 0;
-      for (let i = 0; i < headSize; i++) dot += q[h + i] * keys[p][offset + i];
+      const key = keys[p];
+      let dot = 0,
+        i = 0;
+      for (; i + 3 < headSize; i += 4) {
+        dot += q[h + i] * key[offset + i];
+        dot += q[h + i + 1] * key[offset + i + 1];
+        dot += q[h + i + 2] * key[offset + i + 2];
+        dot += q[h + i + 3] * key[offset + i + 3];
+      }
+      for (; i < headSize; i++) dot += q[h + i] * key[offset + i];
       scores[p] = dot * factor;
       max = Math.max(max, scores[p]);
     }
     for (let p = 0; p < keys.length; p++) sum += scores[p] = Math.exp(scores[p] - max);
-    for (let p = 0; p < keys.length; p++) {
-      const prob = scores[p] / sum;
-      for (let i = 0; i < headSize; i++) out[h + i] += prob * values[p][offset + i];
+    // Accumulate four positions per output read, preserving the float32
+    // rounding that occurs after each individual value contribution.
+    let p = 0;
+    for (; p + 3 < keys.length; p += 4) {
+      const a = scores[p] / sum,
+        b = scores[p + 1] / sum,
+        c = scores[p + 2] / sum,
+        d = scores[p + 3] / sum;
+      const u = values[p],
+        v = values[p + 1],
+        w = values[p + 2],
+        z = values[p + 3];
+      for (let i = 0; i < headSize; i++) {
+        const j = offset + i;
+        let x = Math.fround(out[h + i] + a * u[j]);
+        x = Math.fround(x + b * v[j]);
+        x = Math.fround(x + c * w[j]);
+        out[h + i] = x + d * z[j];
+      }
+    }
+    for (; p < keys.length; p++) {
+      const prob = scores[p] / sum,
+        value = values[p];
+      for (let i = 0; i < headSize; i++) out[h + i] += prob * value[offset + i];
     }
   }
   return out;
 }
 
 // Project four prompt tokens per weight read. Decode stays on the single-vector path.
-export function projectBatch(w: Vector, inputs: Vector[], bias?: Vector) {
+export function projectBatch(w: Vector, inputs: Vector[], bias?: Vector, singles?: Uint8Array) {
   const rows = w.length / inputs[0].length;
   const outputs = inputs.map(() => new Float32Array(rows));
-  projectRows(w, inputs, bias, outputs, 0, rows);
+  projectRows(w, inputs, bias, outputs, 0, rows, singles);
   return outputs;
 }
 
@@ -93,10 +147,17 @@ export function projectRows(
   outputs: Vector[],
   first: number,
   last: number,
+  singles?: Uint8Array,
 ) {
   const n = inputs[0].length;
-  let t = 0;
-  for (; t + 3 < inputs.length; t += 4) {
+  for (let t = 0; t < inputs.length;) {
+    // Each sequence's final one to three tokens follow the same reduction
+    // order they would use in a separate projection.
+    if (t + 3 >= inputs.length || singles?.[t]) {
+      linearRows(w, inputs[t], bias, outputs[t], first, last);
+      t++;
+      continue;
+    }
     const a = inputs[t],
       b = inputs[t + 1],
       c = inputs[t + 2],
@@ -105,24 +166,46 @@ export function projectRows(
       v = outputs[t + 1],
       y = outputs[t + 2],
       z = outputs[t + 3];
-    for (let r = first, p = first * n; r < last; r++) {
+    // Two rows by four tokens keeps both weight and activation reads shared.
+    for (let r = first, p = first * n; r < last; r += 2, p += 2 * n) {
+      const q = r + 1 < last ? p + n : p;
       let s0 = 0,
         s1 = 0,
         s2 = 0,
         s3 = 0;
+      let t0 = 0,
+        t1 = 0,
+        t2 = 0,
+        t3 = 0;
       for (let j = 0; j < n; j++) {
-        const x = w[p++];
-        s0 += x * a[j];
-        s1 += x * b[j];
-        s2 += x * c[j];
-        s3 += x * d[j];
+        const x = w[p + j],
+          next = w[q + j];
+        const aj = a[j],
+          bj = b[j],
+          cj = c[j],
+          dj = d[j];
+        s0 += x * aj;
+        s1 += x * bj;
+        s2 += x * cj;
+        s3 += x * dj;
+        t0 += next * aj;
+        t1 += next * bj;
+        t2 += next * cj;
+        t3 += next * dj;
       }
       const add = bias?.[r] ?? 0;
       u[r] = s0 + add;
       v[r] = s1 + add;
       y[r] = s2 + add;
       z[r] = s3 + add;
+      if (r + 1 < last) {
+        const offset = bias?.[r + 1] ?? 0;
+        u[r + 1] = t0 + offset;
+        v[r + 1] = t1 + offset;
+        y[r + 1] = t2 + offset;
+        z[r + 1] = t3 + offset;
+      }
     }
+    t += 4;
   }
-  for (; t < inputs.length; t++) linearRows(w, inputs[t], bias, outputs[t], first, last);
 }

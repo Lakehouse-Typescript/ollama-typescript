@@ -52,3 +52,36 @@ test('thread limits are validated before loading weights or listening', async ()
     await assert.rejects(startServer({ port: 0, threads }), /threads/);
   }
 });
+
+test('long encoder batches split on four-token boundaries in either direction', (t) => {
+  const w = shared(65 * 4097);
+  const pool = createProjector([w], 3);
+  t.after(() => pool.close());
+  for (const width of [65, 4097]) {
+    const inputs = Array.from({ length: 67 }, (_, i) =>
+      Float32Array.from({ length: width }, (_, j) => Math.cos(i + j)),
+    );
+    assert.deepEqual(pool.project(w, inputs), projectBatch(w, inputs));
+  }
+});
+
+test('mixed projection batches retain each input’s tail reduction order', (t) => {
+  const w = shared(513 * 577);
+  const pool = createProjector([w], 4);
+  t.after(() => pool.close());
+  const inputs = Array.from({ length: 29 }, (_, i) =>
+    Float32Array.from({ length: 513 }, (_, j) => Math.cos(i + j)),
+  );
+  for (const lengths of [[3, 7, 4, 6, 9], [1, 13, 8, 7], [29]]) {
+    const tails = new Uint8Array(inputs.length);
+    let first = 0;
+    const expected = lengths.flatMap((len) => {
+      const start = first;
+      first += len;
+      tails.fill(1, first - (len % 4), first);
+      return projectBatch(w, inputs.slice(start, first));
+    });
+    assert.deepEqual(pool.project(w, inputs, undefined, tails), expected);
+    assert.deepEqual(pool.project(w, inputs), projectBatch(w, inputs));
+  }
+});

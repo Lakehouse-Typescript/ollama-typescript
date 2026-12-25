@@ -29,17 +29,21 @@ port.on('message', (job: Job) => {
       )
         throw Error('Invalid embedding dimensions');
       let prompt_eval_count = 0;
-      const embeddings = input.map((text) => {
+      const sequences = input.map((text) => {
         let ids = model.tokenizer.encode(text);
         if (ids.length > limit) {
           if (job.truncate === false) throw Error('Input exceeds the context length');
           ids = model.bert ? [...ids.slice(0, limit - 1), ids.at(-1)!] : ids.slice(0, limit);
         }
         prompt_eval_count += ids.length;
-        if (!ids.length) return [];
-        const vector = model.embed(ids);
-        return dimensions ? normalize(Float32Array.from(vector.slice(0, dimensions))) : vector;
+        return ids;
       });
+      const vectors = model.bert
+        ? model.embedBatch(sequences)
+        : sequences.map((ids) => (ids.length ? model.embed(ids) : []));
+      const embeddings = dimensions
+        ? vectors.map((vector) => normalize(Float32Array.from(vector.slice(0, dimensions))))
+        : vectors;
       port.postMessage({ result: { embeddings, prompt_eval_count } });
       return;
     }

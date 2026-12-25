@@ -38,6 +38,10 @@ nanosecond durations. The OpenAI-compatible routes default to JSON.
 - BERT with uncased WordPiece, learned positions, bidirectional attention,
   GELU, mean pooling, and L2 normalization. Decoder embeddings use the last
   normalized hidden state. Use `dimensions` for a renormalized prefix.
+  BERT batches share matrix work across short texts, with independent
+  positions, attention and pooling for each text. Pass an input array to
+  `client.embed` or token sequences to `model.embedBatch`. Results follow
+  input order, including duplicates.
 - The supported workload is local text inference. For vision, custom
   template execution, cloud models, and
   authenticated registries, use an upstream server with those capabilities.
@@ -56,8 +60,10 @@ object for typed output. The OpenAI-compatible endpoints accept
 `response_format.type` values `text`, `json_object`, and `json_schema`.
 Pass the schema in `response_format.json_schema.schema`.
 
-The decoder checks the bytes of each candidate token against the current
-grammar state. It can cross field boundaries and split UTF-8 characters
+The decoder groups tokens by leading byte and checks each candidate against
+the current grammar state. For narrow choices it computes scores only for
+eligible tokens. Requests with `logprobs` use the full vocabulary to preserve
+the model's original probabilities. It can cross field boundaries and split UTF-8 characters
 between tokens. A complete document ends generation. With a format set,
 the grammar controls stopping in place of text stop strings. If the output
 budget runs out mid-document, the API returns an error. For streaming,
@@ -139,10 +145,22 @@ seconds or a string such as `"30s"` or `"5m"`. The default is five minutes. A ne
 resident. Zero releases it after the response. Send an empty generation
 request to load a model, or include `keep_alive: 0` to unload it.
 
-The default decoded weight budget is 4 GiB. Configure `maxWeightBytes` in
+The loader reads weights directly into float32 storage or decodes them
+through a reusable buffer of up to 1 MiB. The default decoded weight budget
+is 4 GiB. Configure `maxWeightBytes` in
 `startServer` for a different budget. The attention cache is bounded by the
 model context, 8,192 tokens, and 512 MiB of key/value data. JSON requests
 accept up to 4 MiB, with a separate 8 GiB per-blob default for weights.
+
+Each decoder keeps up to 64 steps from the latest prompt and continuation,
+capped at 8 MiB. It saves raw scores for full projections and hidden states
+for filtered projections, allowing retries with fresh schemas or token
+probabilities. A retry samples again
+with the current settings and reuses scores while the token sequence matches.
+At the first change, computation resumes from the matching prefix. BERT
+models reuse up to 32 recent embeddings. Decoders reuse the latest embedding
+while its context is active. The server releases these caches on model unload.
+
 The store writes a manifest after its layers pass verification. A failed pull
 leaves the existing tag available. Choose models from trusted sources and
 review their licenses with `show`.

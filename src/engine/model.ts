@@ -1,21 +1,32 @@
 import { loadWeights } from './gguf.js';
-import { attention, norm, normalize, residual, type Vector } from './math.js';
-import { createProjector, validateThreads } from './parallel.js';
+import { attention, norm, normalize, residual, selectedLogits, type Vector } from './math.js';
+import { createProjector, encoderBatchSize, validateThreads } from './parallel.js';
 import { Tokenizer } from './tokenizer.js';
 
-function rotary(
-  x: Vector,
-  size: number,
-  pos: number,
-  base: number,
-  interleaved: boolean,
-  factors?: Vector,
-) {
+function startsWith(history: number[], ids: number[]) {
+  if (history.length < ids.length) return false;
+  for (let i = 0; i < ids.length; i++) if (history[i] !== ids[i]) return false;
+  return true;
+}
+
+function rotation(size: number, pos: number, base: number, factors?: Vector) {
+  // Every layer uses the same angles for this position. Retain double
+  // precision until the rotated query and key are stored as float32.
+  const angles = new Float64Array(size);
   for (let i = 0; i < size / 2; i++) {
     const angle = (pos * base ** ((-2 * i) / size)) / (factors?.[i] ?? 1);
-    const cos = Math.cos(angle),
-      sin = Math.sin(angle);
-    const delta = interleaved ? 1 : size / 2;
+    angles[2 * i] = Math.cos(angle);
+    angles[2 * i + 1] = Math.sin(angle);
+  }
+  return angles;
+}
+
+function rotary(x: Vector, angles: Float64Array, interleaved: boolean) {
+  const size = angles.length,
+    delta = interleaved ? 1 : size / 2;
+  for (let i = 0; i < size / 2; i++) {
+    const cos = angles[2 * i],
+      sin = angles[2 * i + 1];
     for (let j = interleaved ? 2 * i : i; j < x.length; j += size) {
       const a = x[j],
         b = x[j + delta];
@@ -66,7 +77,7 @@ export function loadModel(path: string, maxBytes = 4 * 1024 ** 3, threads = 1) {
   function projection(name: string, cols: number, rows: number) {
     const w = get(name + '.weight', cols, rows),
       b = has(name + '.bias') ? get(name + '.bias', rows) : undefined;
-    return (x: Vector[]) => project(w, x, b);
+    return (x: Vector[], tails?: Uint8Array) => project(w, x, b, tails);
   }
   function normalization(name: string, width = dim) {
     const w = get(name + '.weight', width),
@@ -89,8 +100,8 @@ export function loadModel(path: string, maxBytes = 4 * 1024 ** 3, threads = 1) {
     const qNorm = headNorm('attn_q_norm'),
       kNorm = headNorm('attn_k_norm');
     return {
-      query: (x: Vector[]) => query(x).map(qNorm),
-      key: (x: Vector[]) => key(x).map(kNorm),
+      query: (x: Vector[], tails?: Uint8Array) => query(x, tails).map(qNorm),
+      key: (x: Vector[], tails?: Uint8Array) => key(x, tails).map(kNorm),
       value: proj('attn_v', dim, kv),
       output: proj('attn_output', qdim, dim),
       before: normalization(prefix + (bert ? 'attn_output_norm' : 'attn_norm')),
@@ -112,38 +123,64 @@ export function loadModel(path: string, maxBytes = 4 * 1024 ** 3, threads = 1) {
   const factors = has('rope_freqs.weight') ? get('rope_freqs.weight', size / 2) : undefined;
   const maxContext = Math.min(context, 8192, Math.floor((512 * 1024 ** 2) / (8 * kv * layers)));
   const history: number[] = [];
+  // The KV cache can extend beyond the active cursor during a retry. Reuse
+  // the stored results only while the new sequence follows that token path.
+  let cursor = 0,
+    promptLength = 0;
+  const replay: ({ scores: Vector } | { hidden: Vector })[] = [];
+  const replayLimit = Math.min(64, Math.floor((8 * 1024 ** 2) / (Math.max(tokens, dim) * 4)));
+  const embeddings: { ids: number[]; vector: number[] }[] = [];
+  const embeddingLimit = Math.min(bert ? 32 : 1, Math.floor(65536 / (maxContext + dim)));
   const { project, close } = createProjector([...weights.values()], threads);
 
-  function encodeBert(ids: number[], check: () => void) {
-    let hidden: Vector[] = ids.map((id, i) => {
-      const x = row(id);
-      for (let j = 0; j < dim; j++) x[j] += positions![i * dim + j] + types![j];
-      return embedNorm!(x);
+  function encodeBert(sequences: number[][], check: () => void) {
+    // Share only the matrix projections. Positions, attention and pooling
+    // each start over at the beginning of every input.
+    let hidden: Vector[] = [];
+    const ranges = sequences.map((ids) => {
+      const start = hidden.length;
+      for (let i = 0; i < ids.length; i++) {
+        const x = row(ids[i]);
+        for (let j = 0; j < dim; j++) x[j] += positions![i * dim + j] + types![j];
+        hidden.push(embedNorm!(x));
+      }
+      return { start, end: hidden.length };
     });
+    const tails = sequences.length > 1 ? new Uint8Array(hidden.length) : undefined;
+    if (tails) for (const { start, end } of ranges) tails.fill(1, end - ((end - start) % 4), end);
     for (const b of blocks) {
       check();
-      const keys = b.key(hidden),
-        values = b.value(hidden);
-      const out = b.output(b.query(hidden).map((q) => attention(q, keys, values, size)));
+      const keys = b.key(hidden, tails),
+        values = b.value(hidden, tails);
+      const queries = b.query(hidden, tails);
+      for (const { start, end } of ranges) {
+        const k = keys.slice(start, end),
+          v = values.slice(start, end);
+        for (let i = start; i < end; i++) queries[i] = attention(queries[i], k, v, size);
+      }
+      const out = b.output(queries, tails);
       const mid = hidden.map((x, i) => b.before(residual(x, out[i])));
-      const up = b.up(mid);
+      const up = b.up(mid, tails);
       for (const vec of up)
         for (let j = 0; j < ff; j++) {
           const v = vec[j];
           vec[j] = 0.5 * v * (1 + Math.tanh(0.7978845608 * (v + 0.044715 * v * v * v)));
         }
-      const down = b.down(up);
+      const down = b.down(up, tails);
       hidden = mid.map((x, i) => b.after(residual(x, down[i])));
     }
-    const pooled = new Float32Array(dim);
-    for (const vec of hidden) residual(pooled, vec);
-    return pooled;
+    return ranges.map(({ start, end }) => {
+      const pooled = new Float32Array(dim);
+      for (let i = start; i < end; i++) residual(pooled, hidden[i]);
+      return normalize(pooled);
+    });
   }
 
   function step(ids: number[], check: () => void): Vector {
     const pos = history.length;
     if (pos + ids.length > maxContext) throw Error('Context full');
     const hidden = ids.map(row);
+    const angles = ids.map((_, i) => rotation(size, pos + i, base, factors));
     for (const b of blocks) {
       check();
       const input = hidden.map(b.before),
@@ -152,8 +189,8 @@ export function loadModel(path: string, maxBytes = 4 * 1024 ** 3, threads = 1) {
         v = b.value(input);
       // Insert keys in sequence order so a query can only attend to its past.
       const attended = q.map((query, i) => {
-        rotary(query, size, pos + i, base, arch === 'llama', factors);
-        rotary(k[i], size, pos + i, base, arch === 'llama', factors);
+        rotary(query, angles[i], arch === 'llama');
+        rotary(k[i], angles[i], arch === 'llama');
         b.keys[pos + i] = k[i];
         b.values[pos + i] = v[i];
         return attention(query, b.keys, b.values, size);
@@ -171,21 +208,109 @@ export function loadModel(path: string, maxBytes = 4 * 1024 ** 3, threads = 1) {
       for (let i = 0; i < hidden.length; i++) residual(hidden[i], down[i]);
     }
     history.push(...ids);
+    cursor = history.length;
     return outputNorm!(hidden.at(-1)!);
   }
 
-  // Keep the common prompt prefix, recomputing the last token for its logits.
+  function truncate(length: number) {
+    cursor = history.length = length;
+    for (const b of blocks) b.keys.length = b.values.length = length;
+  }
+
   function evaluate(ids: number[], check: () => void) {
     if (!ids.length || ids.length > maxContext) throw Error('Invalid input length');
-    if (bert) return encodeBert(ids, check);
+    replay.length = embeddings.length = 0;
+    promptLength = 0;
     let common = 0;
-    while (common < ids.length - 1 && history[common] === ids[common]) common++;
-    history.length = common;
-    for (const b of blocks) b.keys.length = b.values.length = common;
+    while (common < cursor && common < ids.length - 1 && history[common] === ids[common]) common++;
+    truncate(common);
     let result: Vector;
     for (let i = common; i < ids.length; i += 16) result = step(ids.slice(i, i + 16), check);
     return result!;
   }
+
+  function cachedEmbedding(ids: number[], check: () => void) {
+    const hit = embeddings.findIndex((e) => e.ids.length === ids.length && startsWith(e.ids, ids));
+    if (hit < 0) return;
+    check();
+    const [entry] = embeddings.splice(hit, 1);
+    embeddings.unshift(entry);
+    if (!bert) cursor = ids.length;
+    return entry.vector.slice();
+  }
+
+  function remember(ids: number[], vector: number[]) {
+    if (!embeddingLimit) return;
+    embeddings.unshift({ ids: ids.slice(), vector: vector.slice() });
+    if (embeddings.length > embeddingLimit) embeddings.pop();
+  }
+
+  function embedBatch(inputs: number[][], check = () => {}): number[][] {
+    if (!bert) return inputs.map((ids) => embed(ids, check));
+    const results = new Array<number[]>(inputs.length);
+    let count = 0;
+    const pending: { ids: number[]; indices: number[] }[] = [];
+    function flush() {
+      if (!count) return;
+      const vectors = encodeBert(
+        pending.map((e) => e.ids),
+        check,
+      );
+      pending.forEach(({ ids, indices }, i) => {
+        const vector = vectors[i];
+        remember(ids, vector);
+        for (const index of indices) results[index] = index === indices[0] ? vector : vector.slice();
+      });
+      pending.length = count = 0;
+    }
+    for (const [index, ids] of inputs.entries()) {
+      if (!ids.length || ids.length > maxContext) throw Error('Invalid input length');
+      const cached = cachedEmbedding(ids, check);
+      if (cached) {
+        results[index] = cached;
+        continue;
+      }
+      const duplicate = pending.find((e) => e.ids.length === ids.length && startsWith(e.ids, ids));
+      if (duplicate) {
+        duplicate.indices.push(index);
+        continue;
+      }
+      if (count + ids.length > encoderBatchSize) flush();
+      pending.push({ ids, indices: [index] });
+      count += ids.length;
+    }
+    flush();
+    return results;
+  }
+
+  function embed(ids: number[], check = () => {}): number[] {
+    if (bert) return embedBatch([ids], check)[0];
+    const cached = cachedEmbedding(ids, check);
+    if (cached) return cached;
+    const vector = normalize(evaluate(ids, check));
+    remember(ids, vector);
+    return vector;
+  }
+  // A later retry may use a different grammar or ask for raw logprobs.
+  // Retain the hidden state instead of caching a partially scored vocabulary.
+  function scores(hidden: Vector, candidates?: readonly number[]) {
+    return candidates ? selectedLogits(output, hidden, candidates) : project(output, [hidden])[0];
+  }
+  function scoreAndRemember(index: number, hidden: Vector, candidates?: readonly number[]) {
+    const logits = scores(hidden, candidates);
+    if (index === replay.length && index < replayLimit)
+      replay.push(candidates ? { hidden } : { scores: logits.slice() });
+    return logits;
+  }
+  function replayScores(index: number, candidates?: readonly number[]) {
+    const entry = replay[index];
+    if ('hidden' in entry) return scores(entry.hidden, candidates);
+    if (!candidates) return entry.scores.slice();
+    const masked = new Float32Array(tokens).fill(-Infinity);
+    for (const id of candidates) masked[id] = entry.scores[id];
+    return masked;
+  }
+
   return {
     arch,
     close,
@@ -193,18 +318,36 @@ export function loadModel(path: string, maxBytes = 4 * 1024 ** 3, threads = 1) {
     maxContext,
     dim,
     bert,
-    embed(ids: number[], check = () => {}): number[] {
-      return normalize(evaluate(ids, check));
-    },
-    logits(ids: number[], check = () => {}): Vector {
+    embed,
+    embedBatch,
+    logits(ids: number[], check = () => {}, candidates?: readonly number[]): Vector {
       if (bert) throw Error('Embedding model does not support generation');
-      return project(output, [evaluate(ids, check)])[0];
+      if (replay.length && ids.length === promptLength && startsWith(history, ids)) {
+        check();
+        cursor = promptLength;
+        return replayScores(0, candidates);
+      }
+      const hidden = evaluate(ids, check);
+      promptLength = ids.length;
+      return scoreAndRemember(0, hidden, candidates);
     },
-    next(id: number, check = () => {}): Vector {
+    next(id: number, check = () => {}, candidates?: readonly number[]): Vector {
       if (bert) throw Error('Embedding model does not support generation');
-      return project(output, [step([id], check)])[0];
+      const index = cursor + 1 - promptLength;
+      if (replay[index] && history[cursor] === id) {
+        check();
+        cursor++;
+        return replayScores(index, candidates);
+      }
+      if (cursor < history.length) {
+        truncate(cursor);
+        replay.length = Math.min(replay.length, index);
+      }
+      return scoreAndRemember(index, step([id], check), candidates);
     },
   };
 }
 // Custom implementations used by generate() may have no resources to release.
-export type LanguageModel = Omit<ReturnType<typeof loadModel>, 'close'> & { close?(): void };
+type LoadedModel = ReturnType<typeof loadModel>;
+export type LanguageModel = Omit<LoadedModel, 'close' | 'embedBatch'> &
+  Partial<Pick<LoadedModel, 'close' | 'embedBatch'>>;

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { ModelStore, startServer, Ollama } from '../dist/index.js';
+import { ModelStore, startServer, Ollama, loadModel } from '../dist/index.js';
 
 // Opt-in. Pulls official model layers once into a local, ignored cache.
 const store = new ModelStore(process.env.OLLAMA_TS_MODELS ?? '.local/models');
@@ -34,6 +34,11 @@ test('real Ollama registry models', async (t) => {
     expected.forEach((x, i) => assert.ok(Math.abs(v[i] - x) < 0.0002));
     const dot = (x, y) => x.reduce((sum, v, i) => sum + v * y[i], 0);
     assert.ok(dot(a, b) > dot(a, c));
+    const retry = await client.embed({
+      model: mini,
+      input: ['A puppy runs', 'Hello world', 'A puppy runs'],
+    });
+    assert.deepEqual(retry.embeddings, [b, v, b]);
   });
   await t.test('SmolLM2 reproduces 12 greedy reference tokens', async () => {
     const r = await client.generate({
@@ -74,7 +79,6 @@ test('real Ollama registry models', async (t) => {
 // Independent NumPy float32 evaluation of the Q4_K_M registry weights.
 // Rounding can change the greedy choice when the two largest logits are close.
 test('Qwen2.5 matches the float32 next-token distribution', async () => {
-  const { loadModel } = await import('../dist/engine/index.js');
   if (!(await store.list()).some((item) => item.name === qwen)) await store.pull(qwen);
   const model = loadModel(store.blob((await store.get(qwen)).blob));
   const ids = model.tokenizer.encode('The capital of France is');
@@ -141,4 +145,37 @@ test('SmolLM2 returns schema-constrained JSON, scores, and a tool request', asyn
   const call = result.message.tool_calls[0].function;
   assert.equal(call.name, 'weather');
   assert.ok(['Paris', 'Rome'].includes(call.arguments.city));
+});
+
+test('batch embeddings isolate uneven sequences, duplicates and chunk boundaries', async (t) => {
+  if (!(await store.list()).some((item) => item.name === mini + ':latest')) await store.pull(mini);
+  const path = store.blob((await store.get(mini)).blob);
+  const reference = loadModel(path),
+    batch = loadModel(path, undefined, 4);
+  t.after(() => batch.close());
+  const inputs = ['cat', 'A small puppy', 'A little dog runs', 'cat', 'A fox', 'a '.repeat(113), 'tree'];
+  const ids = inputs.map((text) => reference.tokenizer.encode(text));
+  const expected = ids.map((sequence) => reference.embed(sequence));
+  const actual = batch.embedBatch(ids);
+  assert.deepEqual(actual, expected);
+  actual[0].fill(0);
+  assert.deepEqual(actual[3], expected[0]);
+  assert.deepEqual(batch.embedBatch(ids), expected);
+  const server = await startServer({ store, port: 0 });
+  t.after(() => server.close());
+  const client = new Ollama({ host: server.url });
+  const response = await client.embed({ model: mini, input: inputs });
+  assert.deepEqual(response.embeddings, expected);
+  assert.equal(
+    response.prompt_eval_count,
+    ids.reduce((sum, sequence) => sum + sequence.length, 0),
+  );
+  assert.throws(() => batch.embedBatch([[]]), /input length/);
+  assert.throws(
+    () =>
+      batch.embedBatch([ids[0]], () => {
+        throw Error('cancelled');
+      }),
+    /cancelled/,
+  );
 });
