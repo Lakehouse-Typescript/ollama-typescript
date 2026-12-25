@@ -16,7 +16,7 @@ export interface Job extends GenerationControls {
   truncate?: boolean;
 }
 const port = parentPort!;
-const model = loadModel(workerData.path, workerData.maxBytes);
+const model = loadModel(workerData.path, workerData.maxBytes, workerData.threads);
 port.postMessage({ ready: model.maxContext });
 port.on('message', (job: Job) => {
   try {

@@ -1,5 +1,6 @@
 import { loadWeights } from './gguf.js';
-import { attention, linear, projectBatch, norm, normalize, residual, type Vector } from './math.js';
+import { attention, norm, normalize, residual, type Vector } from './math.js';
+import { createProjector, validateThreads } from './parallel.js';
 import { Tokenizer } from './tokenizer.js';
 
 function rotary(
@@ -24,10 +25,11 @@ function rotary(
   }
 }
 
-export function loadModel(path: string, maxBytes = 4 * 1024 ** 3) {
+export function loadModel(path: string, maxBytes = 4 * 1024 ** 3, threads = 1) {
   if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0)
     throw Error('Invalid decoded weight memory limit');
-  const { metadata: m, get, has } = loadWeights(path, maxBytes);
+  validateThreads(threads);
+  const { metadata: m, get, has, weights } = loadWeights(path, maxBytes, threads > 1);
   const arch = String(m['general.architecture']);
   if (!['llama', 'qwen2', 'qwen3', 'bert'].includes(arch))
     throw Error('Unsupported model architecture ' + arch);
@@ -64,7 +66,7 @@ export function loadModel(path: string, maxBytes = 4 * 1024 ** 3) {
   function projection(name: string, cols: number, rows: number) {
     const w = get(name + '.weight', cols, rows),
       b = has(name + '.bias') ? get(name + '.bias', rows) : undefined;
-    return (x: Vector[]) => projectBatch(w, x, b);
+    return (x: Vector[]) => project(w, x, b);
   }
   function normalization(name: string, width = dim) {
     const w = get(name + '.weight', width),
@@ -110,6 +112,7 @@ export function loadModel(path: string, maxBytes = 4 * 1024 ** 3) {
   const factors = has('rope_freqs.weight') ? get('rope_freqs.weight', size / 2) : undefined;
   const maxContext = Math.min(context, 8192, Math.floor((512 * 1024 ** 2) / (8 * kv * layers)));
   const history: number[] = [];
+  const { project, close } = createProjector([...weights.values()], threads);
 
   function encodeBert(ids: number[], check: () => void) {
     let hidden: Vector[] = ids.map((id, i) => {
@@ -185,6 +188,7 @@ export function loadModel(path: string, maxBytes = 4 * 1024 ** 3) {
   }
   return {
     arch,
+    close,
     tokenizer,
     maxContext,
     dim,
@@ -194,12 +198,13 @@ export function loadModel(path: string, maxBytes = 4 * 1024 ** 3) {
     },
     logits(ids: number[], check = () => {}): Vector {
       if (bert) throw Error('Embedding model does not support generation');
-      return linear(output, evaluate(ids, check));
+      return project(output, [evaluate(ids, check)])[0];
     },
     next(id: number, check = () => {}): Vector {
       if (bert) throw Error('Embedding model does not support generation');
-      return linear(output, step([id], check));
+      return project(output, [step([id], check)])[0];
     },
   };
 }
-export type LanguageModel = ReturnType<typeof loadModel>;
+// Custom implementations used by generate() may have no resources to release.
+export type LanguageModel = Omit<ReturnType<typeof loadModel>, 'close'> & { close?(): void };

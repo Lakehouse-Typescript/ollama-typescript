@@ -37,6 +37,11 @@ Allow extra memory for the tokenizer, temporary buffers, and attention cache.
 The engine expands weights to float32 at load time. Short prompts and concise
 replies work well on a CPU.
 
+The server uses up to four CPU threads by default. Set a thread count with
+`npx ollama-ts serve --threads 2` or `startServer({ threads: 2 })`.
+Threads share a single copy of the weights. Choose one thread to leave
+more CPU time for other applications.
+
 ## Stream a reply
 
 Run `node node_modules/ollama-typescript/examples/chat.mjs` after the quick start. To use the client in an application, import it from `ollama-typescript/client`.
@@ -150,12 +155,18 @@ interface. Set `OLLAMA_TS_MODELS` to choose a store directory. The default is
 | `npm run typecheck` | Check TypeScript types |
 | `npm test` | Build and run the offline suite with a generated GGUF model |
 | `npm run test:models` | Exercise all three models locally, downloading about 715 MB on the first run |
+| `npm run bench -- smollm2:135m 4` | Measure local inference with four threads |
 | `npm pack` | Build an installable tarball |
 
 The model suite uses `.local/models` by default. Set `OLLAMA_TS_MODELS` to
 reuse a different store. The suite checks a greedy reference completion,
 normalized embedding coordinates, semantic similarity, streaming, unloading, schema constraints, token scores,
 and tool requests.
+
+The benchmark uses the same model store as the model suite. Run it with a
+cached model and a thread count from 1 to 32. It reports load time and
+medians from five warm runs, varying the first token on each run. Compare
+one and four threads on the same machine to choose a setting.
 
 See [FEATURES.md](FEATURES.md) for supported endpoints, model layouts, and
 runtime limits.

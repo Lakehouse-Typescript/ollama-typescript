@@ -11,7 +11,7 @@ import { startServer } from './server.js';
 
 const help = `ollama-ts <command> [options]
 
-  serve                       Start the local server
+  serve [--threads N]         Start the local server
   pull MODEL                  Download and verify a model
   create MODEL -f Modelfile   Build from a local GGUF or a model
   run MODEL [PROMPT]          Chat, read stdin, or start an interactive session
@@ -36,6 +36,7 @@ async function main() {
     options: {
       help: { type: 'boolean', short: 'h' },
       host: { type: 'string' },
+      threads: { type: 'string' },
       file: { type: 'string', short: 'f' },
       raw: { type: 'boolean' },
       format: { type: 'string' },
@@ -62,6 +63,7 @@ async function main() {
     const server = await startServer({
       host: url.hostname.replace(/^\[|\]$/g, ''),
       port: Number(url.port || 80),
+      threads: v.threads === undefined ? undefined : Number(v.threads),
     });
     console.log('Listening on ' + server.url);
     process.once('SIGINT', server.close);

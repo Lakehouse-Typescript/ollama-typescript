@@ -2,7 +2,19 @@ export type Vector = Float32Array;
 export function linear(w: Vector, x: Vector, b?: Vector): Vector {
   const n = x.length,
     y = new Float32Array(w.length / n);
-  for (let i = 0, p = 0; i < y.length; i++) {
+  linearRows(w, x, b, y, 0, y.length);
+  return y;
+}
+function linearRows(
+  w: Vector,
+  x: Vector,
+  b: Vector | undefined,
+  y: Vector,
+  first: number,
+  last: number,
+) {
+  const n = x.length;
+  for (let i = first, p = first * n; i < last; i++) {
     let a = 0,
       c = 0,
       d = 0,
@@ -18,7 +30,6 @@ export function linear(w: Vector, x: Vector, b?: Vector): Vector {
     for (; p < end; p++) a += w[p] * x[p - start];
     y[i] = a + c + d + e + (b?.[i] ?? 0);
   }
-  return y;
 }
 export function residual(x: Vector, y: Vector) {
   for (let i = 0; i < x.length; i++) x[i] += y[i];
@@ -69,20 +80,32 @@ export function attention(q: Vector, keys: Vector[], values: Vector[], headSize:
 
 // Project four prompt tokens per weight read. Decode stays on the single-vector path.
 export function projectBatch(w: Vector, inputs: Vector[], bias?: Vector) {
-  const n = inputs[0].length,
-    rows = w.length / n,
-    outputs: Vector[] = [];
+  const rows = w.length / inputs[0].length;
+  const outputs = inputs.map(() => new Float32Array(rows));
+  projectRows(w, inputs, bias, outputs, 0, rows);
+  return outputs;
+}
+
+export function projectRows(
+  w: Vector,
+  inputs: Vector[],
+  bias: Vector | undefined,
+  outputs: Vector[],
+  first: number,
+  last: number,
+) {
+  const n = inputs[0].length;
   let t = 0;
   for (; t + 3 < inputs.length; t += 4) {
     const a = inputs[t],
       b = inputs[t + 1],
       c = inputs[t + 2],
       d = inputs[t + 3];
-    const u = new Float32Array(rows),
-      v = new Float32Array(rows),
-      y = new Float32Array(rows),
-      z = new Float32Array(rows);
-    for (let r = 0, p = 0; r < rows; r++) {
+    const u = outputs[t],
+      v = outputs[t + 1],
+      y = outputs[t + 2],
+      z = outputs[t + 3];
+    for (let r = first, p = first * n; r < last; r++) {
       let s0 = 0,
         s1 = 0,
         s2 = 0,
@@ -100,8 +123,6 @@ export function projectBatch(w: Vector, inputs: Vector[], bias?: Vector) {
       y[r] = s2 + add;
       z[r] = s3 + add;
     }
-    outputs.push(u, v, y, z);
   }
-  for (; t < inputs.length; t++) outputs.push(linear(w, inputs[t], bias));
-  return outputs;
+  for (; t < inputs.length; t++) linearRows(w, inputs[t], bias, outputs[t], first, last);
 }

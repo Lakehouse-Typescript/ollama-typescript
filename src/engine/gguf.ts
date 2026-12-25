@@ -147,14 +147,14 @@ export function inspectGGUF(path: string): Header {
   }
 }
 
-export function loadWeights(path: string, maxBytes: number) {
+export function loadWeights(path: string, maxBytes: number, shared = false) {
   const fd = openSync(path, 'r');
   try {
     const { metadata, tensors, parameters } = header(fd);
     if (parameters * 4 > maxBytes) throw Error('Model exceeds the decoded weight memory limit');
     const weights = new Map<string, Float32Array>();
     for (const t of tensors.values()) {
-      weights.set(t.name, decode(read(fd, t.offset, t.bytes), t.type));
+      weights.set(t.name, decode(read(fd, t.offset, t.bytes), t.type, shared));
     }
     function get(name: string, cols: number, rows = 1) {
       const t = tensors.get(name);
@@ -163,7 +163,7 @@ export function loadWeights(path: string, maxBytes: number) {
       }
       return weights.get(name)!;
     }
-    return { metadata, get, has: (name: string) => weights.has(name) };
+    return { metadata, weights, get, has: (name: string) => weights.has(name) };
   } finally {
     closeSync(fd);
   }

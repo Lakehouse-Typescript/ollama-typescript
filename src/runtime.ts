@@ -42,6 +42,7 @@ export class Runtime {
   constructor(
     private store: ModelStore,
     private maxBytes: number,
+    private threads: number,
   ) {}
   list() {
     return this.active ? [this.active] : [];
@@ -97,7 +98,7 @@ export class Runtime {
       if (this.closed) throw new HttpError(503, 'Server closing');
       const cached = !!this.worker;
       const worker = (this.worker ??= new Worker(new URL('./worker.js', import.meta.url), {
-        workerData: { path: this.store.blob(model.blob), maxBytes: this.maxBytes },
+        workerData: { path: this.store.blob(model.blob), maxBytes: this.maxBytes, threads: this.threads },
         execArgv: [],
       }));
       if (!cached) {

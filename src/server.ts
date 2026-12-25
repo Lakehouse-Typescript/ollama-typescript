@@ -1,6 +1,8 @@
+import { availableParallelism } from 'node:os';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
+import { validateThreads } from './engine/parallel.js';
 import { HttpError, ModelStore, modelName, type StoredModel } from './store.js';
 import { Runtime, keepAlive } from './runtime.js';
 import { validateOptions } from './engine/index.js';
@@ -14,6 +16,7 @@ export interface ServerOptions {
   port?: number;
   store?: ModelStore;
   maxWeightBytes?: number;
+  threads?: number;
 }
 type Body = Record<string, unknown>;
 function bad(message: string): never {
@@ -305,7 +308,8 @@ async function inference(
 
 export async function startServer(config: ServerOptions = {}) {
   const store = config.store ?? new ModelStore();
-  const runtime = new Runtime(store, config.maxWeightBytes ?? 4 * 1024 ** 3);
+  const threads = validateThreads(config.threads ?? Math.min(4, availableParallelism()));
+  const runtime = new Runtime(store, config.maxWeightBytes ?? 4 * 1024 ** 3, threads);
   const controllers = new Set<AbortController>();
   async function route(req: IncomingMessage, res: ServerResponse, signal: AbortSignal) {
     const path = req.url!.split('?')[0],

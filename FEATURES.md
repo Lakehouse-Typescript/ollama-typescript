@@ -44,6 +44,9 @@ nanosecond durations. The OpenAI-compatible routes default to JSON.
 - `ollama-typescript/engine` exposes `inspectGGUF`, `loadModel`, `chatPrompt`,
   and the synchronous `generate` and `generateParts` iterators. Each loaded model owns a mutable
   attention cache. Run one sequence at a time per instance.
+- Direct engine calls default to one thread. Use `loadModel(path, undefined, 4)`
+  to share matrix calculations across four threads. Call `model.close()` when
+  finished to release the helper threads.
 
 ## Structured replies
 
@@ -126,10 +129,13 @@ output position. Embedding requests truncate long inputs by default. Set
 
 ## Runtime and storage
 
-The server schedules up to 32 requests including the running request on one
-worker. It reuses shared prompt prefixes and releases the previous model when
-switching weights. `keep_alive` accepts seconds or a string such as `"30s"`
-or `"5m"`. The default is five minutes. A negative value keeps a model
+The server queues up to 32 requests including the running request. One model
+worker coordinates inference. It uses up to four CPU threads by default,
+including itself, and shares weights across them. Set `--threads` on `serve`
+or `threads` in `startServer` to choose a count from 1 to 32. Small operations
+run on the coordinating thread. The server reuses shared prompt prefixes
+and releases the previous model when switching weights. `keep_alive` accepts
+seconds or a string such as `"30s"` or `"5m"`. The default is five minutes. A negative value keeps a model
 resident. Zero releases it after the response. Send an empty generation
 request to load a model, or include `keep_alive: 0` to unload it.
 
