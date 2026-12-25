@@ -8,6 +8,7 @@ export function validateThreads(threads: number) {
 }
 
 export const encoderBatchSize = 128;
+export const stagingElements = 256 * 1024;
 // Keep dispatch overhead small relative to the work in each tile.
 const tileWeights = 64 * 1024;
 const minimumWork = 2 * tileWeights;
@@ -28,13 +29,13 @@ const enum Field {
 interface SharedJob {
   control: Int32Array;
   weights: Vector[];
-  input: Vector;
+  input: Float64Array;
   output: Vector;
   singles: Uint8Array;
 }
 
-function vectors(data: Vector, width: number, count: number) {
-  return Array.from({ length: count }, (_, i) => data.subarray(i * width, (i + 1) * width));
+function vectors<T extends Vector | Float64Array>(data: T, width: number, count: number) {
+  return Array.from({ length: count }, (_, i) => data.subarray(i * width, (i + 1) * width) as T);
 }
 
 function claim(control: Int32Array) {
@@ -48,7 +49,7 @@ function claim(control: Int32Array) {
 function compute(job: SharedJob) {
   const { control, weights, input, output } = job;
   let epoch: number | undefined;
-  let xs: Vector[] = [],
+  let xs: Float64Array[] = [],
     ys: Vector[] = [];
   for (;;) {
     // Claim before reading the descriptor. A late worker may join a newer job.
@@ -98,8 +99,14 @@ export function createProjector(weights: Vector[], threads: number) {
     return { project: projectBatch, close };
   const indices = new Map(weights.map((w, i) => [w, i]));
   const control = new Int32Array(new SharedArrayBuffer((Field.Tile + 1) * Int32Array.BYTES_PER_ELEMENT));
-  const input = new Float32Array(new SharedArrayBuffer(1024 ** 2));
-  const output = new Float32Array(new SharedArrayBuffer(1024 ** 2));
+  // Widen activations once during staging. Each worker can then reuse the
+  // exact double values across all rows without converting every operand.
+  const input = new Float64Array(
+    new SharedArrayBuffer(stagingElements * Float64Array.BYTES_PER_ELEMENT),
+  );
+  const output = new Float32Array(
+    new SharedArrayBuffer(stagingElements * Float32Array.BYTES_PER_ELEMENT),
+  );
   const singles = new Uint8Array(new SharedArrayBuffer(encoderBatchSize));
   const job = { weights, control, input, output, singles };
   try {
@@ -136,11 +143,11 @@ export function createProjector(weights: Vector[], threads: number) {
         outputs.push(...project(w, xs.slice(i, i + capacity), bias));
       return outputs;
     }
-    // Give every thread a share of short, wide projections. Even row
-    // boundaries also keep the paired dot-product loop on its fast path.
+    // Align tiles to the four-row decode or two-row prompt loop.
     const target = count >= 4 ? tileWeights / 3 : tileWeights;
     const waves = Math.max(1, Math.round(w.length / (target * threads)));
-    const size = 2 * Math.ceil(rows / (2 * waves * threads));
+    const group = count >= 4 ? 2 : 4;
+    const size = group * Math.ceil(rows / (group * waves * threads));
     const tiles = Math.ceil(rows / size);
     for (let i = 0; i < count; i++) input.set(xs[i], i * cols);
     control[Field.Matrix] = indices.get(w)!;

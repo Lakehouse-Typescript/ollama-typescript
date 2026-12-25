@@ -182,3 +182,34 @@ test('filtered projections replay with new schemas or full probabilities', async
     assert.equal(parts.map((x) => x.text).join(''), scored.map((x) => x.text).join(''));
   }
 });
+
+test('packed projections follow logical order and use one allocation per group', async (t) => {
+  const { file } = await setup(t);
+  const { tensors, parameters } = inspectGGUF(file);
+  const data = readFileSync(file);
+  // Interleave unrelated weights on disk and request a different row order.
+  const names = ['blk.0.ffn_gate.weight', 'blk.0.attn_q.weight', 'blk.0.ffn_down.weight'];
+  for (const [i, name] of names.entries()) {
+    const { offset, bytes } = tensors.get(name);
+    for (let j = 0; j < bytes; j += 4) data.writeFloatLE(100 * i + j, offset + j);
+  }
+  writeFileSync(file, data);
+  for (const shared of [false, true]) {
+    const layout = () => [names];
+    const packed = loadWeights(file, parameters * 4, shared, layout);
+    const matrix = packed.packed.get(names[0]);
+    assert.equal(matrix.buffer instanceof SharedArrayBuffer, shared);
+    assert.equal(matrix.length, 48);
+    for (const [i, name] of names.entries()) {
+      const part = packed.get(name, 4, 4);
+      assert.equal(part.buffer, matrix.buffer);
+      assert.equal(part.byteOffset, i * 16 * 4);
+      assert.deepEqual(
+        [...part],
+        Array.from({ length: 16 }, (_, j) => 100 * i + 4 * j),
+      );
+    }
+    assert.throws(() => loadWeights(file, parameters * 4 - 1, shared, layout), /weight memory limit/);
+    assert.throws(() => loadWeights(file, parameters * 4, shared, () => [['missing']]), /Missing/);
+  }
+});

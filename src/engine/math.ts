@@ -14,46 +14,82 @@ export function selectedLogits(w: Vector, x: Vector, ids: readonly number[]) {
 
 function linearRows(
   w: Vector,
-  x: Vector,
-  b: Vector | undefined,
+  x: Vector | Float64Array,
+  bias: Vector | undefined,
   y: Vector,
   first: number,
   last: number,
 ) {
   const n = x.length;
-  // Reuse each input load for two rows. Keep the four independent sums
-  // and their reduction order so single-token results remain bit-identical.
-  for (let i = first, p = first * n; i < last; i += 2, p += 2 * n) {
-    const q = i + 1 < last ? p + n : p;
-    let a0 = 0,
-      a1 = 0,
-      a2 = 0,
-      a3 = 0;
-    let b0 = 0,
-      b1 = 0,
-      b2 = 0,
-      b3 = 0;
-    let j = 0;
+  let i = first;
+  // Project four rows together, loading each activation once. Accumulate
+  // four independent lanes per row to match the original reduction order.
+  if (n % 4 === 0) {
+    for (; i + 3 < last; i += 4) {
+      const p0 = i * n;
+      let a0 = 0,
+        a1 = 0,
+        a2 = 0,
+        a3 = 0;
+      const p1 = (i + 1) * n;
+      let b0 = 0,
+        b1 = 0,
+        b2 = 0,
+        b3 = 0;
+      const p2 = (i + 2) * n;
+      let c0 = 0,
+        c1 = 0,
+        c2 = 0,
+        c3 = 0;
+      const p3 = (i + 3) * n;
+      let d0 = 0,
+        d1 = 0,
+        d2 = 0,
+        d3 = 0;
+      for (let j = 0; j < n; j += 4) {
+        const v0 = x[j];
+        a0 += w[p0 + j] * v0;
+        b0 += w[p1 + j] * v0;
+        c0 += w[p2 + j] * v0;
+        d0 += w[p3 + j] * v0;
+        const v1 = x[j + 1];
+        a1 += w[p0 + j + 1] * v1;
+        b1 += w[p1 + j + 1] * v1;
+        c1 += w[p2 + j + 1] * v1;
+        d1 += w[p3 + j + 1] * v1;
+        const v2 = x[j + 2];
+        a2 += w[p0 + j + 2] * v2;
+        b2 += w[p1 + j + 2] * v2;
+        c2 += w[p2 + j + 2] * v2;
+        d2 += w[p3 + j + 2] * v2;
+        const v3 = x[j + 3];
+        a3 += w[p0 + j + 3] * v3;
+        b3 += w[p1 + j + 3] * v3;
+        c3 += w[p2 + j + 3] * v3;
+        d3 += w[p3 + j + 3] * v3;
+      }
+      y[i] = a0 + a1 + a2 + a3 + (bias?.[i] ?? 0);
+      y[i + 1] = b0 + b1 + b2 + b3 + (bias?.[i + 1] ?? 0);
+      y[i + 2] = c0 + c1 + c2 + c3 + (bias?.[i + 2] ?? 0);
+      y[i + 3] = d0 + d1 + d2 + d3 + (bias?.[i + 3] ?? 0);
+    }
+  }
+  // Also handles individual vocabulary rows in structured generation.
+  for (; i < last; i++) {
+    const p = i * n;
+    let a = 0,
+      b = 0,
+      c = 0,
+      d = 0,
+      j = 0;
     for (; j + 3 < n; j += 4) {
-      const v0 = x[j],
-        v1 = x[j + 1],
-        v2 = x[j + 2],
-        v3 = x[j + 3];
-      a0 += w[p + j] * v0;
-      a1 += w[p + j + 1] * v1;
-      a2 += w[p + j + 2] * v2;
-      a3 += w[p + j + 3] * v3;
-      b0 += w[q + j] * v0;
-      b1 += w[q + j + 1] * v1;
-      b2 += w[q + j + 2] * v2;
-      b3 += w[q + j + 3] * v3;
+      a += w[p + j] * x[j];
+      b += w[p + j + 1] * x[j + 1];
+      c += w[p + j + 2] * x[j + 2];
+      d += w[p + j + 3] * x[j + 3];
     }
-    for (; j < n; j++) {
-      a0 += w[p + j] * x[j];
-      b0 += w[q + j] * x[j];
-    }
-    y[i] = a0 + a1 + a2 + a3 + (b?.[i] ?? 0);
-    if (i + 1 < last) y[i + 1] = b0 + b1 + b2 + b3 + (b?.[i + 1] ?? 0);
+    for (; j < n; j++) a += w[p + j] * x[j];
+    y[i] = a + b + c + d + (bias?.[i] ?? 0);
   }
 }
 export function residual(x: Vector, y: Vector) {
@@ -142,7 +178,7 @@ export function projectBatch(w: Vector, inputs: Vector[], bias?: Vector, singles
 
 export function projectRows(
   w: Vector,
-  inputs: Vector[],
+  inputs: Vector[] | Float64Array[],
   bias: Vector | undefined,
   outputs: Vector[],
   first: number,

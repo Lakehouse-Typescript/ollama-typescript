@@ -85,3 +85,23 @@ test('mixed projection batches retain each input’s tail reduction order', (t) 
     assert.deepEqual(pool.project(w, inputs), projectBatch(w, inputs));
   }
 });
+
+test('four-row decode preserves float32 results across worker tiles and sparse rows', async (t) => {
+  const { selectedLogits } = await import('../dist/engine/math.js');
+  const columns = 896,
+    rows = 259;
+  const w = shared(columns * rows),
+    bias = shared(rows);
+  const pool = createProjector([w, bias], 4);
+  t.after(() => pool.close());
+  const x = Float32Array.from({ length: columns }, (_, j) => Math.cos(j / 13));
+  const [scores] = pool.project(w, [x], bias);
+  const sparse = selectedLogits(w, x, [0, 3, 4, 63, 128, 257, 258]);
+  for (let i = 0; i < rows; i++) {
+    const lanes = [0, 0, 0, 0];
+    for (let j = 0; j < columns; j++) lanes[j % 4] += x[j] * w[i * columns + j];
+    const sum = lanes[0] + lanes[1] + lanes[2] + lanes[3];
+    assert.equal(scores[i], Math.fround(sum + bias[i]));
+    assert.equal(sparse[i], [0, 3, 4, 63, 128, 257, 258].includes(i) ? Math.fround(sum) : -Infinity);
+  }
+});

@@ -1,6 +1,7 @@
 import { loadWeights } from './gguf.js';
+import { allocateWeights } from './weights.js';
 import { attention, norm, normalize, residual, selectedLogits, type Vector } from './math.js';
-import { createProjector, encoderBatchSize, validateThreads } from './parallel.js';
+import { createProjector, encoderBatchSize, stagingElements, validateThreads } from './parallel.js';
 import { Tokenizer } from './tokenizer.js';
 
 function startsWith(history: number[], ids: number[]) {
@@ -36,11 +37,23 @@ function rotary(x: Vector, angles: Float64Array, interleaved: boolean) {
   }
 }
 
+const attentionNames = ['attn_q', 'attn_k', 'attn_v'];
+const feedForwardNames = ['ffn_up', 'ffn_gate'];
+
+function* projectionGroups(names: IterableIterator<string>) {
+  for (const name of names) {
+    const match = /^(blk\.\d+\.)(attn_q|ffn_gate)\.weight$/.exec(name);
+    if (!match) continue;
+    const parts = match[2] === 'attn_q' ? attentionNames : feedForwardNames;
+    yield parts.map((part) => match[1] + part + '.weight');
+  }
+}
+
 export function loadModel(path: string, maxBytes = 4 * 1024 ** 3, threads = 1) {
   if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0)
     throw Error('Invalid decoded weight memory limit');
   validateThreads(threads);
-  const { metadata: m, get, has, weights } = loadWeights(path, maxBytes, threads > 1);
+  const { metadata: m, get, has, packed } = loadWeights(path, maxBytes, threads > 1, projectionGroups);
   const arch = String(m['general.architecture']);
   if (!['llama', 'qwen2', 'qwen3', 'bert'].includes(arch))
     throw Error('Unsupported model architecture ' + arch);
@@ -74,10 +87,32 @@ export function loadModel(path: string, maxBytes = 4 * 1024 ** 3, threads = 1) {
     if (!Number.isInteger(id) || id < 0 || id >= tokens) throw Error('Invalid token id');
     return table.slice(id * dim, (id + 1) * dim);
   };
+  const matrices: Vector[] = [];
+  function bind(w: Vector, bias?: Vector) {
+    matrices.push(w);
+    if (bias) matrices.push(bias);
+    return (x: Vector[], tails?: Uint8Array) => project(w, x, bias, tails);
+  }
   function projection(name: string, cols: number, rows: number) {
-    const w = get(name + '.weight', cols, rows),
-      b = has(name + '.bias') ? get(name + '.bias', rows) : undefined;
-    return (x: Vector[], tails?: Uint8Array) => project(w, x, b, tails);
+    return bind(
+      get(name + '.weight', cols, rows),
+      has(name + '.bias') ? get(name + '.bias', rows) : undefined,
+    );
+  }
+  function combined(prefix: string, names: string[], widths: number[]) {
+    const rows = widths.reduce((a, b) => a + b, 0);
+    let bias: Vector | undefined;
+    let offset = 0;
+    for (const [i, part] of names.entries()) {
+      const name = prefix + part;
+      get(name + '.weight', dim, widths[i]);
+      if (has(name + '.bias')) {
+        bias ??= allocateWeights(rows, threads > 1);
+        bias.set(get(name + '.bias', widths[i]), offset);
+      }
+      offset += widths[i];
+    }
+    return bind(packed.get(prefix + names[0] + '.weight')!, bias);
   }
   function normalization(name: string, width = dim) {
     const w = get(name + '.weight', width),
@@ -95,20 +130,29 @@ export function loadModel(path: string, maxBytes = 4 * 1024 ** 3, threads = 1) {
         return x;
       };
     }
-    const query = proj('attn_q', dim, qdim),
-      key = proj('attn_k', dim, kv);
+    const qkv = combined(prefix, attentionNames, [qdim, kv, kv]);
     const qNorm = headNorm('attn_q_norm'),
       kNorm = headNorm('attn_k_norm');
     return {
-      query: (x: Vector[], tails?: Uint8Array) => query(x, tails).map(qNorm),
-      key: (x: Vector[], tails?: Uint8Array) => key(x, tails).map(kNorm),
-      value: proj('attn_v', dim, kv),
+      attentionInputs(x: Vector[], tails?: Uint8Array) {
+        const projected = qkv(x, tails);
+        const queries: Vector[] = [],
+          keys: Vector[] = [],
+          values: Vector[] = [];
+        for (const vec of projected) {
+          queries.push(qNorm(vec.subarray(0, qdim)));
+          // Only keys and values live beyond this layer in a decoder.
+          const cache = bert ? vec.subarray(qdim) : vec.slice(qdim);
+          keys.push(kNorm(cache.subarray(0, kv)));
+          values.push(cache.subarray(kv));
+        }
+        return { queries, keys, values };
+      },
       output: proj('attn_output', qdim, dim),
       before: normalization(prefix + (bert ? 'attn_output_norm' : 'attn_norm')),
       after: normalization(prefix + (bert ? 'layer_output_norm' : 'ffn_norm')),
-      up: proj('ffn_up', dim, ff),
+      up: bert ? proj('ffn_up', dim, ff) : combined(prefix, feedForwardNames, [ff, ff]),
       down: proj('ffn_down', ff, dim),
-      gate: bert ? undefined : proj('ffn_gate', dim, ff),
       keys: [] as Vector[],
       values: [] as Vector[],
     };
@@ -131,7 +175,14 @@ export function loadModel(path: string, maxBytes = 4 * 1024 ** 3, threads = 1) {
   const replayLimit = Math.min(64, Math.floor((8 * 1024 ** 2) / (Math.max(tokens, dim) * 4)));
   const embeddings: { ids: number[]; vector: number[] }[] = [];
   const embeddingLimit = Math.min(bert ? 32 : 1, Math.floor(65536 / (maxContext + dim)));
-  const { project, close } = createProjector([...weights.values()], threads);
+  if (!bert) matrices.push(output);
+  const { project, close } = createProjector(matrices, threads);
+
+  // Keep grouped projections in shared staging even on wider encoders.
+  const batchLimit = Math.min(
+    encoderBatchSize,
+    Math.floor(stagingElements / Math.max(dim, ff, qdim + 2 * kv)),
+  );
 
   function encodeBert(sequences: number[][], check: () => void) {
     // Share only the matrix projections. Positions, attention and pooling
@@ -150,9 +201,7 @@ export function loadModel(path: string, maxBytes = 4 * 1024 ** 3, threads = 1) {
     if (tails) for (const { start, end } of ranges) tails.fill(1, end - ((end - start) % 4), end);
     for (const b of blocks) {
       check();
-      const keys = b.key(hidden, tails),
-        values = b.value(hidden, tails);
-      const queries = b.query(hidden, tails);
+      const { queries, keys, values } = b.attentionInputs(hidden, tails);
       for (const { start, end } of ranges) {
         const k = keys.slice(start, end),
           v = values.slice(start, end);
@@ -183,10 +232,7 @@ export function loadModel(path: string, maxBytes = 4 * 1024 ** 3, threads = 1) {
     const angles = ids.map((_, i) => rotation(size, pos + i, base, factors));
     for (const b of blocks) {
       check();
-      const input = hidden.map(b.before),
-        q = b.query(input),
-        k = b.key(input),
-        v = b.value(input);
+      const { queries: q, keys: k, values: v } = b.attentionInputs(hidden.map(b.before));
       // Insert keys in sequence order so a query can only attend to its past.
       const attended = q.map((query, i) => {
         rotary(query, angles[i], arch === 'llama');
@@ -197,12 +243,14 @@ export function loadModel(path: string, maxBytes = 4 * 1024 ** 3, threads = 1) {
       });
       const out = b.output(attended);
       const mid = hidden.map((x, i) => b.after(residual(x, out[i])));
-      const up = b.up(mid),
-        gate = b.gate!(mid);
+      const up = b.up(mid);
       for (let i = 0; i < up.length; i++) {
-        const u = up[i],
-          g = gate[i];
-        for (let j = 0; j < ff; j++) u[j] *= g[j] / (1 + Math.exp(-g[j]));
+        const u = up[i];
+        for (let j = 0; j < ff; j++) {
+          const gate = u[ff + j];
+          u[j] *= gate / (1 + Math.exp(-gate));
+        }
+        up[i] = u.subarray(0, ff);
       }
       const down = b.down(up);
       for (let i = 0; i < hidden.length; i++) residual(hidden[i], down[i]);
@@ -275,7 +323,7 @@ export function loadModel(path: string, maxBytes = 4 * 1024 ** 3, threads = 1) {
         duplicate.indices.push(index);
         continue;
       }
-      if (count + ids.length > encoderBatchSize) flush();
+      if (count + ids.length > batchLimit) flush();
       pending.push({ ids, indices: [index] });
       count += ids.length;
     }
