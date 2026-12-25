@@ -1,0 +1,142 @@
+# Compatibility
+
+The implementation targets the [local Ollama HTTP API](https://docs.ollama.com/api/introduction).
+The tables below describe the implemented subset. The three models in the
+[quick start](README.md#quick-start) have end-to-end checks.
+
+## HTTP routes
+
+| Method | Path | Behavior |
+| --- | --- | --- |
+| GET, HEAD | `/` | Service health |
+| GET | `/api/version`, `/api/tags`, `/api/ps` | Package version, available models, resident model |
+| POST | `/api/generate`, `/api/chat` | Text completion and chat, NDJSON or a single JSON reply |
+| POST | `/api/embed`, `/api/embeddings` | Batch and legacy single-input embeddings |
+| POST | `/api/show` | Model details, template, parameters, license, GGUF metadata |
+| POST | `/api/pull` | Pull a single-file model from the public registry with digest verification |
+| HEAD, POST | `/api/blobs/sha256:…` | Check and upload a content-addressed blob |
+| POST | `/api/create`, `/api/copy` | Create from a local tag or uploaded GGUF, copy a tag |
+| DELETE | `/api/delete` | Remove the tag and retain cached blobs for reuse |
+| GET | `/v1/models`, `/v1/models/{id}` | OpenAI-compatible model listing and retrieval |
+| POST | `/v1/completions`, `/v1/chat/completions` | Single-choice text output with JSON or SSE and optional streamed usage |
+| POST | `/v1/embeddings` | String inputs with float or base64 output |
+
+Native generation, chat, pull, and create routes default to streaming over
+HTTP. The TypeScript client defaults to buffered responses. Native stream
+errors use an `error` record. Final generation records include counts and
+nanosecond durations. The OpenAI-compatible routes default to JSON.
+
+## Engine
+
+- GGUF v2 and v3, little-endian. F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1,
+  Q8_0, Q4_K, Q5_K, and Q6_K tensor blocks.
+- Dense Llama, Qwen2, and Qwen3 layouts with byte-level BPE, grouped-query
+  attention, rotary positions, RMS normalization, SwiGLU, tied or independent
+  output weights, and optional query/key normalization. Chat uses ChatML or
+  Llama 3 headers selected from the vocabulary. Raw generation accepts
+  a complete prompt. Qwen3 and Llama 3 header support are experimental.
+- BERT with uncased WordPiece, learned positions, bidirectional attention,
+  GELU, mean pooling, and L2 normalization. Decoder embeddings use the last
+  normalized hidden state. Use `dimensions` for a renormalized prefix.
+- The supported workload is local text inference. For vision, custom
+  template execution, cloud models, and
+  authenticated registries, use an upstream server with those capabilities.
+- `ollama-typescript/engine` exposes `inspectGGUF`, `loadModel`, `chatPrompt`,
+  and the synchronous `generate` and `generateParts` iterators. Each loaded model owns a mutable
+  attention cache. Run one sequence at a time per instance.
+
+## Structured replies
+
+The native [structured output](https://docs.ollama.com/capabilities/structured-outputs)
+interface accepts `format: "json"` for an object or array, or a JSON Schema
+object for typed output. The OpenAI-compatible endpoints accept
+`response_format.type` values `text`, `json_object`, and `json_schema`.
+Pass the schema in `response_format.json_schema.schema`.
+
+The decoder checks the bytes of each candidate token against the current
+grammar state. It can cross field boundaries and split UTF-8 characters
+between tokens. A complete document ends generation. With a format set,
+the grammar controls stopping in place of text stop strings. If the output
+budget runs out mid-document, the API returns an error. For streaming,
+wait for the final success record before parsing the assembled text.
+
+| Schema feature | Supported form |
+| --- | --- |
+| Objects | Up to 128 declared properties, any field order, `required`, boolean `additionalProperties` |
+| Arrays | Homogeneous `items`, `minItems`, `maxItems` |
+| Strings | UTF-8, JSON escapes, `minLength`, `maxLength` |
+| Numbers | JSON numbers, integers, inclusive integer ranges of up to 1,024 values with both bounds supplied |
+| Choices | Boolean, null, `const`, `enum`, type lists, `anyOf` |
+| Reuse | Local JSON Pointer references to definitions, up to 32 schema levels |
+
+For named properties, generation chooses from the declared keys. An open
+object with zero declared properties allows arbitrary keys. Schema annotations
+such as descriptions and titles are accepted. The server reports unsupported
+keywords before inference.
+
+## Function calls
+
+Chat accepts [function tools](https://docs.ollama.com/capabilities/tool-calling)
+with object parameter schemas. The decoder uses a constrained JSON choice
+between the permitted functions and, in auto mode, a direct answer. Each
+function uses its own argument schema. Tool mode and formatted or scored
+text replies are separate request modes.
+
+- `tool_choice` accepts `auto`, `required`, `none`, or a named function
+  selector such as `{"type":"function","function":{"name":"weather"}}`.
+- Up to 32 distinct functions can be offered. A response can request up to
+  eight calls. Set `parallel_tool_calls: false` for a single call.
+- The server emits a complete tool selection in one streamed delta. Native
+  arguments are objects. The OpenAI-compatible route provides JSON strings,
+  call IDs and the `tool_calls` finish reason.
+- The caller runs the chosen functions. Include the assistant's original
+  calls and corresponding results on the next turn. Native results use
+  `tool_name` and OpenAI-compatible results use `tool_call_id`.
+
+## Token probabilities
+
+Native chat and generation support `logprobs: true` and `top_logprobs`
+from 0 to 20. Each record contains the token text, original bytes, and
+natural log probability under the model distribution before penalties,
+temperature, candidate filters, and grammar constraints. A constrained
+choice can therefore differ from the highest-scoring alternative. Use
+the byte arrays to reconstruct characters split across tokens.
+
+OpenAI-compatible chat returns `choices[].logprobs.content`. Text completions
+accept an integer `logprobs` count and return token, log probability,
+alternative, and text offset arrays.
+
+## Generation controls
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `temperature` | 0.8 | Set to 0 for greedy selection |
+| `num_predict` | 128 | Output token budget, with negative values using the available context |
+| `num_ctx` | Model and runtime limit | Combined prompt and output window |
+| `seed` | Random | Reproducible sampling within this implementation |
+| `top_k`, `top_p`, `min_p` | 40, 0.9, 0 | Candidate filters |
+| `repeat_penalty`, `repeat_last_n` | 1.1, 64 | Repetition controls |
+| `frequency_penalty`, `presence_penalty` | 0, 0 | Count and occurrence penalties |
+| `stop` | Model defaults | Stop strings matched across token boundaries |
+
+Model parameters override engine defaults. Request options take priority.
+Generation retains the most recent prompt tokens and reserves at least one
+output position. Embedding requests truncate long inputs by default. Set
+`truncate: false` to receive an error when an input exceeds the context.
+
+## Runtime and storage
+
+The server schedules up to 32 requests including the running request on one
+worker. It reuses shared prompt prefixes and releases the previous model when
+switching weights. `keep_alive` accepts seconds or a string such as `"30s"`
+or `"5m"`. The default is five minutes. A negative value keeps a model
+resident. Zero releases it after the response. Send an empty generation
+request to load a model, or include `keep_alive: 0` to unload it.
+
+The default decoded weight budget is 4 GiB. Configure `maxWeightBytes` in
+`startServer` for a different budget. The attention cache is bounded by the
+model context, 8,192 tokens, and 512 MiB of key/value data. JSON requests
+accept up to 4 MiB, with a separate 8 GiB per-blob default for weights.
+The store writes a manifest after its layers pass verification. A failed pull
+leaves the existing tag available. Choose models from trusted sources and
+review their licenses with `show`.

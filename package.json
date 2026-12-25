@@ -1,0 +1,23 @@
+{
+  "name": "ollama-typescript",
+  "version": "0.1.0",
+  "description": "Run GGUF language and embedding models locally with a TypeScript CPU engine, HTTP server, CLI and streaming client.",
+  "type": "module",
+  "engines": { "node": ">=22.15" },
+  "exports": {
+    ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" },
+    "./client": { "types": "./dist/client.d.ts", "default": "./dist/client.js" },
+    "./engine": { "types": "./dist/engine/index.d.ts", "default": "./dist/engine/index.js" }
+  },
+  "bin": { "ollama-ts": "dist/cli.js" },
+  "files": ["dist", "examples", "FEATURES.md"],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit",
+    "start": "node dist/cli.js serve",
+    "test": "npm run build && node --test test/*.test.mjs",
+    "test:models": "npm run build && node --test test/models.integration.mjs",
+    "prepack": "npm run build"
+  },
+  "devDependencies": { "@types/node": ">=22", "typescript": ">=5.9" }
+}

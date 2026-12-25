@@ -1,0 +1,308 @@
+import { type LanguageModel } from './model.js';
+import { JsonConstraint } from './grammar.js';
+import type { Message, Options, GenerationControls, Logprob } from '../types.js';
+export { loadModel, type LanguageModel } from './model.js';
+export { inspectGGUF, type Header, type Metadata, type Tensor } from './gguf.js';
+export { Tokenizer } from './tokenizer.js';
+export type {
+  Options,
+  Message,
+  JsonSchema,
+  OutputFormat,
+  GenerationControls,
+  Logprob,
+} from '../types.js';
+
+export function validateOptions(options: Options) {
+  if (!options || typeof options !== 'object' || Array.isArray(options))
+    throw Error('Expected options object');
+  const bounds: Record<string, [number, number, boolean?]> = {
+    temperature: [0, 100],
+    num_ctx: [2, 1048576, true],
+    num_predict: [-2, 1048576, true],
+    seed: [-1, 4294967295, true],
+    top_k: [0, 1000000, true],
+    top_p: [0, 1],
+    min_p: [0, 1],
+    repeat_penalty: [0, 100],
+    repeat_last_n: [-1, 1048576, true],
+    frequency_penalty: [-2, 2],
+    presence_penalty: [-2, 2],
+  };
+  for (const [key, v] of Object.entries(options)) {
+    if (key === 'stop') {
+      if (
+        !Array.isArray(v) ||
+        v.length > 128 ||
+        !v.every((s) => typeof s === 'string' && s.length > 0 && s.length <= 4096)
+      )
+        throw Error('Invalid stop sequences');
+      continue;
+    }
+    if (!Object.hasOwn(bounds, key)) throw Error('Unsupported option ' + key);
+    const [min, max, integer] = bounds[key];
+    if (!Number.isFinite(v) || v < min || v > max || (integer && !Number.isInteger(v)))
+      throw Error('Invalid option ' + key);
+  }
+}
+
+function random(seed?: number) {
+  if (seed === undefined || seed === -1) return Math.random;
+  let state = seed;
+  return () => {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+    return state / 4294967296;
+  };
+}
+
+export function sample(
+  logits: Float32Array,
+  history: number[],
+  opts: Options,
+  rng: () => number,
+  allowed?: (id: number) => boolean,
+) {
+  const {
+    temperature = 0.8,
+    top_k = 40,
+    top_p = 0.9,
+    min_p = 0,
+    repeat_penalty = 1.1,
+    repeat_last_n = 64,
+    frequency_penalty = 0,
+    presence_penalty = 0,
+  } = opts;
+  const counts = new Map<number, number>();
+  for (
+    let j = repeat_last_n < 0 ? 0 : Math.max(0, history.length - repeat_last_n);
+    j < history.length;
+    j++
+  ) {
+    const id = history[j];
+    counts.set(id, 1 + (counts.get(id) ?? 0));
+  }
+  for (const [id, count] of counts) {
+    const v = logits[id],
+      p = repeat_penalty || 1;
+    logits[id] = (v > 0 ? v / p : v * p) - frequency_penalty * count - presence_penalty;
+  }
+  if (temperature === 0 || top_k === 1) {
+    let best = -1;
+    for (let i = 0; i < logits.length; i++) {
+      if ((best < 0 || logits[i] > logits[best]) && (!allowed || allowed(i))) best = i;
+    }
+    if (best < 0 || !Number.isFinite(logits[best])) throw Error('No valid next token');
+    return best;
+  }
+  // Most requests only need a few dozen candidates out of a large vocabulary.
+  const order: number[] = [];
+  if (top_k > 0 && top_k <= 256) {
+    for (let i = 0; i < logits.length; i++) {
+      if (order.length === top_k && logits[i] <= logits[order[top_k - 1]]) continue;
+      if (allowed && !allowed(i)) continue;
+      let pos = order.length;
+      while (pos > 0 && logits[i] > logits[order[pos - 1]]) pos--;
+      order.splice(pos, 0, i);
+      if (order.length > top_k) order.pop();
+    }
+  } else {
+    for (let i = 0; i < logits.length; i++) if (!allowed || allowed(i)) order.push(i);
+    order.sort((a, b) => logits[b] - logits[a]);
+  }
+  const best = order[0];
+  if (!Number.isFinite(logits[best])) throw Error('No valid next token');
+  const probs: number[] = [];
+  let sum = 0;
+  for (let i = 0; i < Math.min(top_k || order.length, order.length); i++) {
+    const prob = Math.exp((logits[order[i]] - logits[best]) / temperature);
+    if (prob < min_p) break;
+    probs.push(prob);
+    sum += prob;
+  }
+  let mass = 0;
+  for (const p of probs) {
+    mass += p;
+    if (mass >= top_p * sum) break;
+  }
+  let draw = rng() * mass;
+  for (let i = 0; i < probs.length; i++) if ((draw -= probs[i]) <= 0) return order[i];
+  return best;
+}
+
+export function chatPrompt(model: LanguageModel, messages: Message[], system = '') {
+  const turns =
+    system && messages[0]?.role !== 'system'
+      ? [{ role: 'system', content: system }, ...messages]
+      : messages;
+  const ids = model.tokenizer.ids;
+  if (ids.has('<|im_start|>'))
+    return (
+      turns.map((m) => '<|im_start|>' + m.role + '\n' + m.content + '<|im_end|>\n').join('') +
+      '<|im_start|>assistant\n'
+    );
+  if (ids.has('<|start_header_id|>'))
+    return (
+      turns
+        .map((m) => '<|start_header_id|>' + m.role + '<|end_header_id|>\n\n' + m.content + '<|eot_id|>')
+        .join('') + '<|start_header_id|>assistant<|end_header_id|>\n\n'
+    );
+  throw Error('Unknown chat template. Use raw generation.');
+}
+
+export class StopBuffer {
+  private pending = '';
+  constructor(private stops: string[]) {}
+  push(piece: string) {
+    this.pending += piece;
+    let first = this.pending.length,
+      hold = 0;
+    for (const stop of this.stops) {
+      const idx = this.pending.indexOf(stop);
+      if (idx >= 0) first = Math.min(first, idx);
+      for (let n = Math.min(this.pending.length, stop.length - 1); n > hold; n--) {
+        if (this.pending.endsWith(stop.slice(0, n))) {
+          hold = n;
+          break;
+        }
+      }
+    }
+    const done = first < this.pending.length;
+    const text = this.pending.slice(0, done ? first : this.pending.length - hold);
+    this.pending = done ? '' : this.pending.slice(text.length);
+    return { text, done };
+  }
+  flush() {
+    const s = this.pending;
+    this.pending = '';
+    return s;
+  }
+}
+
+function probability(model: LanguageModel, logits: Float32Array, id: number, k: number): Logprob {
+  // Report the model distribution before sampling controls and grammar masks.
+  const top: number[] = [];
+  let max = -Infinity;
+  for (let i = 0; i < logits.length; i++) {
+    max = Math.max(max, logits[i]);
+    if (!k || (top.length === k && logits[i] <= logits[top[k - 1]])) continue;
+    let j = top.length;
+    while (j && logits[i] > logits[top[j - 1]]) j--;
+    top.splice(j, 0, i);
+    if (top.length > k) top.pop();
+  }
+  let sum = 0;
+  for (let i = 0; i < logits.length; i++) sum += Math.exp(logits[i] - max);
+  const logZ = Math.log(sum) + max;
+  function entry(i: number) {
+    const bytes = model.tokenizer.tokenBytes(i);
+    return {
+      token: Buffer.from(bytes).toString('utf8'),
+      bytes: Array.from(bytes),
+      logprob: logits[i] - logZ,
+    };
+  }
+  return { ...entry(id), ...(k ? { top_logprobs: top.map(entry) } : {}) };
+}
+
+export interface GenerationPart {
+  text: string;
+  logprobs?: Logprob[];
+}
+export function* generateParts(
+  model: LanguageModel,
+  prompt: string,
+  options: Options = {},
+  controls: GenerationControls = {},
+  check = () => {},
+) {
+  validateOptions(options);
+  const { format, logprobs, top_logprobs = 0 } = controls;
+  if (
+    !Number.isInteger(top_logprobs) ||
+    top_logprobs < 0 ||
+    top_logprobs > 20 ||
+    (top_logprobs && !logprobs)
+  )
+    throw Error('top_logprobs requires logprobs and an integer from 0 to 20');
+  const constraint = format === undefined ? undefined : new JsonConstraint(format);
+  const rng = random(options.seed),
+    decoder = new TextDecoder(),
+    filter = new StopBuffer(options.stop ?? []);
+  const limit = Math.min(options.num_ctx ?? model.maxContext, model.maxContext);
+  const tokenizer = model.tokenizer;
+  const ids = tokenizer.encode(prompt).slice(-(limit - 1));
+  const requested = options.num_predict ?? 128;
+  const count = Math.min(requested < 0 ? limit : requested, limit - ids.length);
+  const start = process.hrtime.bigint();
+  let logits = model.logits(ids, check);
+  const promptTime = process.hrtime.bigint();
+  const prompt_eval_count = ids.length;
+  let eval_count = 0,
+    stopped = false;
+  const pending: Logprob[] = [];
+  let emittedBytes = 0;
+  function part(text: string): GenerationPart {
+    if (!logprobs) return { text };
+    emittedBytes += Buffer.byteLength(text);
+    const rows: Logprob[] = [];
+    while (pending.length && emittedBytes > 0) {
+      const row = pending.shift()!;
+      emittedBytes -= row.bytes.length;
+      rows.push(row);
+    }
+    return { text, logprobs: rows };
+  }
+  const allowed = constraint
+    ? (id: number) =>
+        tokenizer.end.has(id)
+          ? constraint.complete
+          : !tokenizer.isSpecial(id) && constraint.accepts(tokenizer.tokenBytes(id))
+    : undefined;
+  for (let i = 0; i < count; i++) {
+    check();
+    const id = sample(logprobs ? logits.slice() : logits, ids, options, rng, allowed);
+    eval_count++;
+    if (tokenizer.end.has(id)) {
+      stopped = true;
+      break;
+    }
+    ids.push(id);
+    const bytes = tokenizer.tokenBytes(id);
+    constraint?.advance(bytes);
+    if (logprobs) pending.push(probability(model, logits, id, top_logprobs));
+    const decoded = decoder.decode(bytes, { stream: true });
+    const piece = constraint ? { text: decoded, done: constraint.finished } : filter.push(decoded);
+    if (piece.text) yield part(piece.text);
+    if (piece.done) {
+      stopped = true;
+      break;
+    }
+    if (i + 1 < count) logits = model.next(id, check);
+  }
+  if (constraint && !constraint.complete)
+    throw Error('JSON output incomplete. Increase num_predict or num_ctx.');
+  const rest = filter.flush() + decoder.decode();
+  if (rest) yield part(rest);
+  return {
+    done_reason: stopped || constraint?.complete ? ('stop' as const) : ('length' as const),
+    prompt_eval_count,
+    eval_count,
+    prompt_eval_duration: Number(promptTime - start),
+    eval_duration: Number(process.hrtime.bigint() - promptTime),
+  };
+}
+
+export function* generate(
+  model: LanguageModel,
+  prompt: string,
+  options: Options = {},
+  check = () => {},
+  controls: GenerationControls = {},
+) {
+  const stream = generateParts(model, prompt, options, controls, check);
+  for (;;) {
+    const { done, value } = stream.next();
+    if (done) return value;
+    yield value.text;
+  }
+}

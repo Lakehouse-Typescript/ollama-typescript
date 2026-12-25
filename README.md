@@ -1,0 +1,166 @@
+# ollama-typescript
+
+Run small language models and compute embeddings on a CPU with Node.js 22.15+
+and TypeScript. The package includes a local HTTP server, a command line, a
+streaming client, and a GGUF inference engine. Node.js supplies the runtime
+dependencies.
+
+[Quick start](#quick-start) · [Client](#stream-a-reply) · [Structured output](#generate-structured-json) · [Tools](#request-a-function-call) · [Local models](#create-a-model) · [Compatibility](FEATURES.md)
+
+## Quick start
+
+From a checkout, build the package and start the server.
+
+```sh
+npm ci
+npm run build
+npm start
+```
+
+In another terminal in the same directory, run a small chat model. The first
+run downloads and verifies the model from the public Ollama registry.
+
+```sh
+node dist/cli.js run smollm2:135m --temperature 0 --num-predict 24 "What is the capital of France?"
+```
+
+Run `node dist/cli.js run smollm2:135m` to start an interactive chat. Use
+`/clear` for a fresh conversation and `/bye` to exit. Pipe text into `run` for
+a single reply. Use `--raw` to supply the complete prompt.
+
+For a local CLI installation, run `npm pack` and then
+`npm install -g ./ollama-typescript-0.1.0.tgz`. The executable is `ollama-ts`.
+
+| Model | Download | Decoded weights | Use |
+| --- | ---: | ---: | --- |
+| `smollm2:135m` | 271 MB | 538 MB | Short chats and completions |
+| `qwen2.5:0.5b` | 398 MB | 1.98 GB | Multilingual chat |
+| `all-minilm` | 46 MB | 90 MB | 384-dimensional text embeddings |
+
+Allow extra memory for the tokenizer, temporary buffers, and attention cache.
+The engine expands weights to float32 at load time. Short prompts and concise
+replies work well on a CPU.
+
+## Stream a reply
+
+Run `node examples/chat.mjs` after the quick start. From another project,
+install the local tarball and import the client as follows.
+
+```ts
+import { Ollama } from 'ollama-typescript/client';
+
+const client = new Ollama({ host: 'http://127.0.0.1:11434' });
+const stream = await client.chat({
+  model: 'smollm2:135m',
+  messages: [{ role: 'user', content: 'Why do leaves look green?' }],
+  options: { temperature: 0, num_predict: 48 },
+  stream: true,
+});
+
+for await (const part of stream) process.stdout.write(part.message.content);
+```
+
+The client returns one response by default. Set `stream: true` for an async
+iterator. Pass an `AbortSignal` as `signal` to cancel a request. The client
+also connects to an existing Ollama server. The client-only import uses the
+standard Fetch and Streams APIs.
+
+## Generate structured JSON
+
+Use a JSON Schema to constrain the model as it generates each token.
+The example limits the capital to three candidate cities.
+
+```sh
+node dist/cli.js run smollm2:135m --temperature 0 --format examples/capital.schema.json "Return JSON with the capital of France."
+node examples/structured.mjs
+```
+
+The CLI also accepts `--format json` for a free-form object or array. In the
+client, pass `format: 'json'` or a schema object to `generate` or `chat`.
+The [structured example](examples/structured.mjs) parses the result and
+prints each token's log probability. Set `logprobs: true` and
+`top_logprobs: 2` to inspect the two leading alternatives per token.
+
+## Request a function call
+
+Run `node examples/tools.mjs` to let the model select arguments for a
+weather lookup. The [example](examples/tools.mjs) uses sample data and
+sends the lookup result back to the model for a structured summary. It
+checks both fields against the observation before presenting the summary.
+
+The application controls execution. Check each function name and argument,
+invoke the corresponding local implementation, and append the assistant
+message followed by a `role: 'tool'` result. Choose `tool_choice: 'required'`
+for a mandatory call or use the default `'auto'` for a call or direct answer.
+
+## Compute embeddings
+
+```sh
+node dist/cli.js pull all-minilm
+node dist/cli.js embed all-minilm "A cat sleeps on the sofa."
+node examples/similarity.mjs
+```
+
+`embed` accepts one string or an array and returns unit vectors in input order.
+The dot product of two unit vectors gives their cosine similarity.
+
+## Create a model
+
+Save the following as `Modelfile` and run the commands below.
+
+```text
+FROM smollm2:135m
+SYSTEM """Answer each question in a single sentence."""
+PARAMETER temperature 0
+PARAMETER num_predict 40
+```
+
+```sh
+node dist/cli.js create concise -f Modelfile
+node dist/cli.js run concise "How does a compass work?"
+node dist/cli.js show concise
+node dist/cli.js stop concise
+```
+
+For local weights, use `FROM ./model.gguf` with a supported GGUF file.
+Paths resolve from the Modelfile directory. The CLI uploads the file by
+SHA-256 digest. Derived models share the original weight blob.
+
+## Embed the server
+
+```ts
+import { ModelStore, Ollama, startServer } from 'ollama-typescript';
+
+const store = new ModelStore('./models');
+const server = await startServer({ store, port: 0 });
+try {
+  const client = new Ollama({ host: server.url });
+  await client.pull({ model: 'all-minilm' });
+  const result = await client.embed({ model: 'all-minilm', input: ['oak', 'maple'] });
+  console.log(result.embeddings.length);
+} finally {
+  await server.close();
+}
+```
+
+The default address is `http://127.0.0.1:11434`. Set `OLLAMA_HOST` or
+`--host` for the CLI. Keep this unauthenticated service on a trusted local
+interface. Set `OLLAMA_TS_MODELS` to choose a store directory. The default is
+`~/.ollama-typescript/models`. The server supports asynchronous disposal.
+
+## Development
+
+| Command | Purpose |
+| --- | --- |
+| `npm run typecheck` | Check TypeScript types |
+| `npm test` | Build and run the offline suite with a generated GGUF model |
+| `npm run test:models` | Exercise all three models locally, downloading about 715 MB on the first run |
+| `npm pack` | Build an installable tarball |
+
+The model suite uses `.local/models` by default. Set `OLLAMA_TS_MODELS` to
+reuse a different store. The suite checks a greedy reference completion,
+normalized embedding coordinates, semantic similarity, streaming, unloading, schema constraints, token scores,
+and tool requests.
+
+See [FEATURES.md](FEATURES.md) for supported endpoints, model layouts, and
+runtime limits.

@@ -1,0 +1,8 @@
+{
+  "type": "object",
+  "properties": {
+    "capital": { "type": "string", "enum": ["London", "Paris", "Berlin"] }
+  },
+  "required": ["capital"],
+  "additionalProperties": false
+}
