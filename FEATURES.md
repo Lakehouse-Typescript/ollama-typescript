@@ -1,7 +1,9 @@
-# Compatibility
+# Ollama TypeScript compatibility
+
+[Quick start](README.md#quick-start) · [ollama-typescript](README.md)
 
 The implementation targets the [local Ollama HTTP API](https://docs.ollama.com/api/introduction).
-The tables below describe the implemented subset. The three models in the
+The tables below list supported requests and model formats. The three models in the
 [quick start](README.md#quick-start) have end-to-end checks.
 
 ## HTTP routes
@@ -80,8 +82,7 @@ wait for the final success record before parsing the assembled text.
 
 For named properties, generation chooses from the declared keys. An open
 object with zero declared properties allows arbitrary keys. Schema annotations
-such as descriptions and titles are accepted. The server reports unsupported
-keywords before inference.
+such as descriptions and titles are accepted. The server checks keywords before inference and identifies any that need to change.
 
 An `enum` or `const` narrows the combined choices of a type list, `anyOf`, or
 local `$ref`. For example, `{"type":["string","null"],"enum":["Paris"]}`

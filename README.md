@@ -1,11 +1,8 @@
-# ollama-typescript
+# Ollama TypeScript — Local GGUF inference and embeddings
 
-Run small language models and compute embeddings on a CPU with Node.js 22.15+
-and TypeScript. The package includes a local HTTP server, a command line, a
-streaming client, and a GGUF inference engine. Node.js supplies the runtime
-dependencies.
+Run GGUF language models and generate embeddings on a CPU with a TypeScript inference engine for Node.js. Use the local HTTP server, CLI, or streaming client on Node.js 22.15+. Node.js supplies the runtime dependencies.
 
-[Quick start](#quick-start) · [Client](#stream-a-reply) · [Structured output](#generate-structured-json) · [Tools](#request-a-function-call) · [Local models](#create-a-model) · [Compatibility](FEATURES.md) · [Apache 2.0](LICENSE)
+[Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/ollama-typescript/blob/main/FEATURES.md) · [Client](#stream-a-reply) · [Structured output](#generate-structured-json) · [Tools](#request-a-function-call) · [Local models](#create-a-model) · [Compatibility](FEATURES.md) · [Apache 2.0](LICENSE)
 
 ## Quick start
 
