@@ -108,6 +108,124 @@ test('unrecognized and contradictory schemas produce errors', () => {
   ])
     assert.throws(() => new JsonConstraint(f), /schema/);
 });
+test('enum and const restrict the combined type list, including nullable fields', () => {
+  const schema = { type: ['string', 'null'], enum: ['Paris', 'Rome', 12], minLength: 5 };
+  assert.ok(matches(schema, '"Paris"'));
+  for (const other of ['null', '"Rome"', '12', '"Berlin"']) assert.ok(!matches(schema, other));
+  assert.ok(matches({ type: ['integer', 'null'], const: null }, 'null'));
+  assert.ok(matches({ type: ['boolean', 'array'], enum: [[true]] }, '[true]'));
+  assert.throws(() => new JsonConstraint({ ...schema, enum: [false, 'Rome'] }), /empty enum/);
+  assert.throws(() => new JsonConstraint({ ...schema, type: ['string', 'bad'] }), /type bad/);
+});
+test('const and enum compare JSON objects by value and arrays in order', () => {
+  const value = { city: 'Hanoi', data: [{ a: true, b: 2 }, null] };
+  const copy = { data: [{ b: 2, a: true }, null], city: 'Hanoi' };
+  const schema = { type: 'object', enum: [copy], const: value };
+  assert.ok(matches(schema, JSON.stringify(value)));
+  const nested = {
+    properties: {
+      city: { type: 'string' },
+      data: { items: { anyOf: [{ const: copy.data[0] }, { type: 'null' }] } },
+    },
+  };
+  assert.ok(matches({ ...nested, const: value }, JSON.stringify(value)));
+  assert.ok(matches({ ...nested, enum: [copy] }, JSON.stringify(copy)));
+  const wrong = { data: [{ a: false, b: 2 }] };
+  assert.throws(() => new JsonConstraint({ ...nested, const: wrong }), /empty enum/);
+  for (const other of [
+    { ...copy, extra: false },
+    { ...copy, data: copy.data.toReversed() },
+    { ...copy, data: [{ b: 2, a: false }, null] },
+  ])
+    assert.throws(() => new JsonConstraint({ ...schema, enum: [other] }), /empty enum/);
+});
+test('finite choices narrow local references and anyOf without dropping branch constraints', () => {
+  const schema = {
+    $defs: { name: { type: ['string', 'null'], minLength: 2 } },
+    $ref: '#/$defs/name',
+    enum: ['ok', 'x', 3],
+  };
+  assert.ok(matches(schema, '"ok"'));
+  for (const other of ['"x"', 'null', '3']) assert.ok(!matches(schema, other));
+  const choice = { anyOf: [{ type: 'boolean' }, { type: 'null' }], enum: [false, 'ok'] };
+  assert.ok(matches(choice, 'false'));
+  for (const other of ['true', 'null', '"ok"']) assert.ok(!matches(choice, other));
+  assert.throws(() => new JsonConstraint({ ...choice, enum: [42] }), /empty enum/);
+  assert.throws(() => new JsonConstraint({ ...schema, enum: 'ok' }), /enum/);
+  assert.throws(() => new JsonConstraint({ ...schema, minimum: 0 }), /siblings/);
+});
+test('prefix choices can end or continue inside a token without leaking into other branches', () => {
+  const item = { type: 'integer', minimum: -10, maximum: 101, enum: [-10, -1, 1, 1, 10, 101] };
+  const schema = { type: 'array', items: item };
+  const bytes = Buffer.from('[-1,-10,1,10,101]');
+  for (let split = 1; split < bytes.length; split++) {
+    const g = new JsonConstraint(schema);
+    const prefix = bytes.subarray(0, split);
+    const tail = bytes.subarray(split);
+    assert.ok(g.accepts(prefix));
+    g.advance(prefix);
+    assert.ok(g.accepts(tail));
+    assert.ok(!g.accepts(Buffer.concat([tail, Buffer.from('0')])));
+    g.advance(tail);
+    assert.ok(g.finished);
+  }
+  for (const value of ['[-101]', '[100]', '[11]', '[1,0]', '[1,]']) assert.ok(!matches(schema, value));
+  const g = new JsonConstraint(item);
+  g.advance(Buffer.from('1'));
+  assert.ok(g.complete && !g.finished && g.canStart(48));
+  g.advance(Buffer.from('01'));
+  assert.ok(g.finished);
+});
+test('shared key prefixes keep independent values, required fields and duplicate checks', () => {
+  const names = ['a', 'aa', 'a"b', 'a\\b', 'a🦊', '__proto__', '', 'constructor'];
+  const properties = Object.fromEntries(names.map((name, i) => [name, { const: i }]));
+  const schema = { type: 'object', properties, required: ['a', 'aa'] };
+  const text = JSON.stringify(Object.fromEntries(names.map((key, i) => [key, i]).reverse()));
+  const g = new JsonConstraint(schema);
+  for (const b of Buffer.from(text)) {
+    assert.ok(g.canStart(b));
+    g.advance(Uint8Array.of(b));
+  }
+  assert.ok(g.finished);
+  assert.ok(matches(schema, '{"aa": 1, "a":0}'));
+  for (const wrong of ['{"a":0}', '{"a":0,"aa":0}', '{"a":0,"aa":1,"a":0}', '{"aaa":0}'])
+    assert.ok(!matches(schema, wrong));
+  const partial = new JsonConstraint(schema);
+  partial.advance(Buffer.from('{"a":0,"a'));
+  assert.ok(!partial.accepts(Buffer.from('"')));
+  assert.ok(partial.accepts(Buffer.from('a":1}')));
+});
+test('nullable choices work through native JSON, OpenAI streaming and tool arguments', async (t) => {
+  const { client, post } = await setup(t, {}, 1024);
+  const schema = {
+    type: 'object',
+    properties: { city: { type: ['string', 'null'], enum: ['Paris'] } },
+    required: ['city'],
+  };
+  const native = await client.generate({ model, prompt: 'hi', options, format: schema });
+  assert.deepEqual(JSON.parse(native.response), { city: 'Paris' });
+  const stream = await post('/v1/chat/completions', {
+    model,
+    messages,
+    temperature: 0,
+    stream: true,
+    response_format: { type: 'json_schema', json_schema: { name: 'city', schema } },
+  });
+  assert.equal(stream.status, 200);
+  const frames = (await stream.text()).trim().split('\n\n');
+  assert.equal(frames.pop(), 'data: [DONE]');
+  const text = frames.map((s) => JSON.parse(s.slice(6)).choices[0].delta.content ?? '').join('');
+  assert.equal(text, native.response);
+  const result = await client.chat({
+    model,
+    messages,
+    options,
+    tools: [{ type: 'function', function: { name: 'weather', parameters: schema } }],
+    tool_choice: 'required',
+    parallel_tool_calls: false,
+  });
+  assert.deepEqual(result.message.tool_calls[0].function.arguments, { city: 'Paris' });
+});
 test('native generate and chat enforce schemas before sampling and stream scores', async (t) => {
   const { client } = await setup(t);
   const raw = await client.generate({

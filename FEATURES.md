@@ -83,6 +83,15 @@ object with zero declared properties allows arbitrary keys. Schema annotations
 such as descriptions and titles are accepted. The server reports unsupported
 keywords before inference.
 
+An `enum` or `const` narrows the combined choices of a type list, `anyOf`, or
+local `$ref`. For example, `{"type":["string","null"],"enum":["Paris"]}`
+allows only `"Paris"`. Include `null` in the enum to allow it as a result.
+Object keys can appear in any order when comparing values. Array order matters.
+An empty intersection fails before generation.
+
+Run `npm run build && node scripts/benchmark-grammar.mjs` to measure schema
+compilation and byte matching on a CPU without loading model weights.
+
 ## Function calls
 
 Chat accepts [function tools](https://docs.ollama.com/capabilities/tool-calling)

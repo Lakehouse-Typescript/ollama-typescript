@@ -18,12 +18,16 @@ function union(states: State[]): State {
   return {
     final: states.some((s) => s.final),
     next(byte) {
-      const next = new Set<State>();
+      // Most bytes enter at most one branch, even in a large vocabulary.
+      let first: State | undefined;
+      let others: Set<State> | undefined;
       for (const s of states) {
         const n = s.next(byte);
-        if (n) next.add(n);
+        if (!n || n === first) continue;
+        if (!first) first = n;
+        else (others ??= new Set([first])).add(n);
       }
-      if (next.size) return union([...next]);
+      return others ? union([...others]) : first;
     },
   };
 }
@@ -37,14 +41,48 @@ const lazy =
     let start: State | undefined;
     return { next: (b) => (start ??= rule()(after)).next(b) };
   };
+function matchBytes(bytes: Buffer, i: number, done: () => State): State {
+  return i === bytes.length
+    ? done()
+    : { next: (b) => (b === bytes[i] ? matchBytes(bytes, i + 1, done) : undefined) };
+}
 function literal(text: string): Rule {
   const bytes = Buffer.from(text);
-  return (after) => {
-    function at(i: number): State {
-      return i === bytes.length ? after : { next: (b) => (b === bytes[i] ? at(i + 1) : undefined) };
+  return (after) => matchBytes(bytes, 0, () => after);
+}
+
+// Group distinct literals only along the prefix being explored. Once a single
+// candidate remains, compare its suffix directly without building more maps.
+function matchPrefix<T extends { bytes: Buffer }>(
+  entries: T[],
+  done: (entry: T) => State,
+  offset = 0,
+): State {
+  if (entries.length === 1) return matchBytes(entries[0].bytes, offset, () => done(entries[0]));
+  const groups = new Map<number, T[]>();
+  let terminal: State | undefined;
+  for (const entry of entries) {
+    if (entry.bytes.length === offset) {
+      terminal = done(entry);
+      continue;
     }
-    return at(0);
+    const b = entry.bytes[offset];
+    const group = groups.get(b);
+    if (group) group.push(entry);
+    else groups.set(b, [entry]);
+  }
+  const more: State = {
+    next(b) {
+      const group = groups.get(b);
+      if (group) return matchPrefix(group, done, offset + 1);
+    },
   };
+  // A number such as 1 can end here or extend to 10 or 101.
+  return terminal ? union([terminal, more]) : more;
+}
+function literals(texts: string[]): Rule {
+  const entries = texts.map((text) => ({ bytes: Buffer.from(text) }));
+  return (after) => matchPrefix(entries, () => after);
 }
 const byteIf =
   (test: (b: number) => boolean): Rule =>
@@ -133,8 +171,13 @@ function quoted(min = 0, max = Infinity): Rule {
   const body =
     (count: number): Rule =>
     (after) => {
-      const more = count < max ? character(lazy(() => body(count + 1))(after)) : undefined;
-      return { next: (b) => (b === 34 && count >= min ? after : more?.next(b)) };
+      const state: State = { next: (b) => (b === 34 && count >= min ? after : more?.next(b)) };
+      // Unbounded strings can reuse the same character rules after the minimum.
+      const more =
+        count < max
+          ? character(count >= min && max === Infinity ? state : lazy(() => body(count + 1))(after))
+          : undefined;
+      return state;
     };
   return seq(literal('"'), body(0));
 }
@@ -155,32 +198,28 @@ function freeObject(value: Rule): Rule {
   return seq(literal('{'), rest(true));
 }
 function fields(props: Record<string, Rule>, required: Set<string>): Rule {
-  const remaining = (names: string[], first: boolean): Rule =>
+  const members = Object.entries(props).map(([name, rule]) => ({
+    bytes: Buffer.from(JSON.stringify(name)),
+    required: required.has(name),
+    value: seq(colon, rule),
+  }));
+  const remaining = (available: typeof members, first: boolean): Rule =>
     lazy(() => {
       const alternatives: Rule[] = [];
-      if (!names.some((n) => required.has(n))) alternatives.push(literal('}'));
-      if (names.length)
-        alternatives.push(
-          seq(
-            first ? empty : comma,
-            choice(
-              ...names.map((name) =>
-                seq(
-                  literal(JSON.stringify(name)),
-                  colon,
-                  props[name],
-                  remaining(
-                    names.filter((n) => n !== name),
-                    false,
-                  ),
-                ),
-              ),
-            ),
-          ),
-        );
+      if (!available.some((f) => f.required)) alternatives.push(literal('}'));
+      if (available.length) {
+        // Only build the selected field's value and remaining keys. Speculative
+        // token checks must leave the other branches untouched.
+        const member: Rule = (after) =>
+          matchPrefix(available, (field) => {
+            const rest = remaining(available.filter((f) => f !== field), false);
+            return field.value(rest(after));
+          });
+        alternatives.push(seq(first ? empty : comma, member));
+      }
       return choice(...alternatives);
     });
-  return seq(literal('{'), remaining(Object.keys(props), true));
+  return seq(literal('{'), remaining(members, true));
 }
 const bool = choice(literal('true'), literal('false'));
 const nil = literal('null');
@@ -230,14 +269,55 @@ function bounds(min: unknown, max: unknown) {
   return [min, Number(max ?? Infinity)];
 }
 
+// Compare object literals independently of member order, including objects in
+// arrays. Only the rules used to check a parent literal need this ordering.
+function comparisonText(value: unknown) {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  return JSON.stringify(value, (_, v: unknown) =>
+    object(v) ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, v[k]])) : v,
+  );
+}
+
+function restrict(
+  rule: Rule,
+  fixed: unknown,
+  values: unknown[] | undefined,
+  checkingParent: boolean,
+): Rule {
+  if (values !== undefined && (!Array.isArray(values) || !values.length || values.length > 1024))
+    invalid('enum');
+  if (fixed !== undefined && values) {
+    const key = comparisonText(fixed);
+    if (!values.some((v) => comparisonText(v) === key)) invalid('empty enum intersection');
+  }
+  const start = rule(end);
+  const choices = new Set<string>();
+  const candidates = fixed === undefined ? values ?? [] : [fixed];
+  for (const value of candidates) {
+    const key = comparisonText(value);
+    if (key === undefined || !consume(start, Buffer.from(key))?.final) continue;
+    choices.add(!checkingParent && typeof value === 'object' ? JSON.stringify(value) : key);
+  }
+  if (!choices.size) invalid('empty enum intersection');
+  return literals([...choices]);
+}
+
 function compile(root: JsonSchema): Rule {
   let nodes = 0;
-  function visit(s: JsonSchema, depth = 0, scope = root): Rule {
+  function visit(s: JsonSchema, depth = 0, scope = root, checkingParent = false): Rule {
     if (!object(s) || depth > 32 || ++nodes > 1024) invalid('schema depth or size');
     for (const key of Object.keys(s)) if (!keywords.has(key)) invalid(key);
     // Each tool's parameter schema can bring its own local definitions.
     if (s.$defs !== undefined || s.definitions !== undefined) scope = s;
-    const sub = (v: JsonSchema) => visit(v, depth + 1, scope);
+    // Intersect finite choices with the whole union. A nullable type can have
+    // valid string choices even when none of its choices are null.
+    const finite = s.const !== undefined || s.enum !== undefined;
+    const sub = (v: JsonSchema) => visit(v, depth + 1, scope, checkingParent || finite);
+    if (!finite) return shape(s, sub, scope);
+    const { const: fixed, enum: values, ...base } = s;
+    return restrict(shape(base, sub, scope), fixed, values, checkingParent);
+  }
+  function shape(s: JsonSchema, sub: (v: JsonSchema) => Rule, scope: JsonSchema): Rule {
     if (s.$ref !== undefined) {
       if (typeof s.$ref !== 'string' || !s.$ref.startsWith('#/')) invalid('local $ref expected');
       let target: unknown = scope;
@@ -323,7 +403,7 @@ function compile(root: JsonSchema): Rule {
             hi - lo > 1023
           )
             invalid('bounded integer range');
-          rule = choice(...Array.from({ length: hi - lo + 1 }, (_, i) => literal(String(lo + i))));
+          rule = literals(Array.from({ length: hi - lo + 1 }, (_, i) => String(lo + i)));
         }
         break;
       }
@@ -342,22 +422,6 @@ function compile(root: JsonSchema): Rule {
         break;
       default:
         invalid('type ' + String(type));
-    }
-    if (s.const !== undefined || s.enum !== undefined) {
-      const values = s.const === undefined ? s.enum : [s.const];
-      if (
-        !Array.isArray(values) ||
-        values.length < 1 ||
-        values.length > 1024 ||
-        (s.enum !== undefined && !Array.isArray(s.enum))
-      )
-        invalid('enum');
-      const choices = values
-        .filter((v) => s.enum === undefined || s.enum.includes(v))
-        .map((v) => JSON.stringify(v))
-        .filter((text) => typeof text === 'string' && consume(rule(end), Buffer.from(text))?.final);
-      if (!choices.length) invalid('empty enum intersection');
-      rule = choice(...choices.map(literal));
     }
     return rule;
   }
@@ -391,14 +455,19 @@ export class JsonConstraint {
   canStart(byte: number) {
     return !!this.transition(byte);
   }
-  accepts(bytes: Uint8Array) {
-    if (!bytes.length) return false;
+  private preview(bytes: Uint8Array) {
+    if (!bytes.length) return;
     const next = this.transition(bytes[0]);
-    return !!next && (bytes.length === 1 || !!consume(next, bytes.subarray(1)));
+    return next && (bytes.length === 1 ? next : consume(next, bytes.subarray(1)));
+  }
+  accepts(bytes: Uint8Array) {
+    return !!this.preview(bytes);
   }
   advance(bytes: Uint8Array) {
-    const next = consume(this.state, bytes);
+    if (!bytes.length) return;
+    const next = this.preview(bytes);
     if (!next) throw Error('Token violates JSON constraint');
+    if (next === this.state) return;
     this.state = next;
     this.first.length = 0;
   }
