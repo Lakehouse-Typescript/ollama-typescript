@@ -143,11 +143,10 @@ export function createProjector(weights: Vector[], threads: number) {
         outputs.push(...project(w, xs.slice(i, i + capacity), bias));
       return outputs;
     }
-    // Align tiles to the four-row decode or two-row prompt loop.
+    // Align tiles to pairs of rows in both projection loops.
     const target = count >= 4 ? tileWeights / 3 : tileWeights;
     const waves = Math.max(1, Math.round(w.length / (target * threads)));
-    const group = count >= 4 ? 2 : 4;
-    const size = group * Math.ceil(rows / (group * waves * threads));
+    const size = 2 * Math.ceil(rows / (2 * waves * threads));
     const tiles = Math.ceil(rows / size);
     for (let i = 0; i < count; i++) input.set(xs[i], i * cols);
     control[Field.Matrix] = indices.get(w)!;

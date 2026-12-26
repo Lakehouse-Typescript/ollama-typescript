@@ -78,6 +78,24 @@ test('decoding beyond the retry window and resuming an embedding use the active 
   assert.throws(() => m.next(300), /token/);
 });
 
+test('prompt chunks retain all final-layer keys and values for later tokens', async (t) => {
+  const fresh = await contextualModel(t);
+  for (const length of [15, 16, 17, 18, 19, 20, 32, 35]) {
+    const ids = Array.from({ length }, (_, i) => i + 1);
+    const batch = fresh(),
+      single = fresh();
+    // The fixture has width four, so all projection paths sum in the same order.
+    let scores = single.logits([ids[0]]);
+    for (const id of ids.slice(1)) scores = single.next(id);
+    assert.deepEqual(batch.logits(ids), scores);
+    const scoresAfter = single.next(90);
+    assert.deepEqual(batch.next(90), scoresAfter);
+    const embedded = fresh();
+    embedded.embed(ids);
+    assert.deepEqual(embedded.next(90), scoresAfter);
+  }
+});
+
 test('paired rows preserve arithmetic order and only write the requested range', () => {
   for (const width of [1, 3, 4, 7, 16, 33]) {
     const w = Float32Array.from({ length: 9 * width }, (_, i) => Math.sin(i));

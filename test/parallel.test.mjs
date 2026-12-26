@@ -86,7 +86,7 @@ test('mixed projection batches retain each input’s tail reduction order', (t) 
   }
 });
 
-test('four-row decode preserves float32 results across worker tiles and sparse rows', async (t) => {
+test('paired-row decode preserves float32 results across worker tiles and sparse rows', async (t) => {
   const { selectedLogits } = await import('../dist/engine/math.js');
   const columns = 896,
     rows = 259;
@@ -104,4 +104,23 @@ test('four-row decode preserves float32 results across worker tiles and sparse r
     assert.equal(scores[i], Math.fround(sum + bias[i]));
     assert.equal(sparse[i], [0, 3, 4, 63, 128, 257, 258].includes(i) ? Math.fround(sum) : -Infinity);
   }
+});
+
+test('nonadjacent tail tokens keep four-lane sums across worker tiles', (t) => {
+  const width = 512,
+    rows = 517;
+  const w = shared(width * rows),
+    bias = shared(rows);
+  w.fill(0);
+  // Sequential sums lose the small term. The four-lane tail cancels
+  // the two large terms first, then adds the small one.
+  for (let i = 0; i < rows; i++) w.set([2 ** 60, 1, 0, 0, -(2 ** 60)], i * width);
+  const pool = createProjector([w, bias], 4);
+  t.after(() => pool.close());
+  const xs = Array.from({ length: 15 }, (_, i) => new Float32Array(width).fill(i + 1));
+  const tails = new Uint8Array(xs.length);
+  for (const index of [4, 9, 14]) tails[index] = 1;
+  const expected = xs.map((_, i) => bias.map((v) => v + (tails[i] ? i + 1 : 0)));
+  assert.deepEqual(projectBatch(w, xs, bias, tails), expected);
+  assert.deepEqual(pool.project(w, xs, bias, tails), expected);
 });

@@ -22,57 +22,39 @@ function linearRows(
 ) {
   const n = x.length;
   let i = first;
-  // Project four rows together, loading each activation once. Accumulate
-  // four independent lanes per row to match the original reduction order.
+  // Walk both halves of the tile sequentially. Each pair shares activations
+  // and keeps four accumulators per row, just like sparse scoring.
   if (n % 4 === 0) {
-    for (; i + 3 < last; i += 4) {
-      const p0 = i * n;
+    const half = Math.floor((last - first) / 2);
+    for (; i < first + half; i++) {
+      const p = i * n,
+        q = (i + half) * n;
       let a0 = 0,
         a1 = 0,
         a2 = 0,
         a3 = 0;
-      const p1 = (i + 1) * n;
       let b0 = 0,
         b1 = 0,
         b2 = 0,
         b3 = 0;
-      const p2 = (i + 2) * n;
-      let c0 = 0,
-        c1 = 0,
-        c2 = 0,
-        c3 = 0;
-      const p3 = (i + 3) * n;
-      let d0 = 0,
-        d1 = 0,
-        d2 = 0,
-        d3 = 0;
       for (let j = 0; j < n; j += 4) {
-        const v0 = x[j];
-        a0 += w[p0 + j] * v0;
-        b0 += w[p1 + j] * v0;
-        c0 += w[p2 + j] * v0;
-        d0 += w[p3 + j] * v0;
-        const v1 = x[j + 1];
-        a1 += w[p0 + j + 1] * v1;
-        b1 += w[p1 + j + 1] * v1;
-        c1 += w[p2 + j + 1] * v1;
-        d1 += w[p3 + j + 1] * v1;
-        const v2 = x[j + 2];
-        a2 += w[p0 + j + 2] * v2;
-        b2 += w[p1 + j + 2] * v2;
-        c2 += w[p2 + j + 2] * v2;
-        d2 += w[p3 + j + 2] * v2;
-        const v3 = x[j + 3];
-        a3 += w[p0 + j + 3] * v3;
-        b3 += w[p1 + j + 3] * v3;
-        c3 += w[p2 + j + 3] * v3;
-        d3 += w[p3 + j + 3] * v3;
+        const v0 = x[j],
+          v1 = x[j + 1],
+          v2 = x[j + 2],
+          v3 = x[j + 3];
+        a0 += w[p + j] * v0;
+        a1 += w[p + j + 1] * v1;
+        a2 += w[p + j + 2] * v2;
+        a3 += w[p + j + 3] * v3;
+        b0 += w[q + j] * v0;
+        b1 += w[q + j + 1] * v1;
+        b2 += w[q + j + 2] * v2;
+        b3 += w[q + j + 3] * v3;
       }
       y[i] = a0 + a1 + a2 + a3 + (bias?.[i] ?? 0);
-      y[i + 1] = b0 + b1 + b2 + b3 + (bias?.[i + 1] ?? 0);
-      y[i + 2] = c0 + c1 + c2 + c3 + (bias?.[i + 2] ?? 0);
-      y[i + 3] = d0 + d1 + d2 + d3 + (bias?.[i + 3] ?? 0);
+      y[i + half] = b0 + b1 + b2 + b3 + (bias?.[i + half] ?? 0);
     }
+    i += half;
   }
   // Also handles individual vocabulary rows in structured generation.
   for (; i < last; i++) {
@@ -92,6 +74,49 @@ function linearRows(
     y[i] = a + b + c + d + (bias?.[i] ?? 0);
   }
 }
+// Two leftover tokens can share a weight read, but cannot use the
+// four-token loop: their dot products use four separate partial sums.
+function pairedTokens(
+  w: Vector,
+  a: Vector | Float64Array,
+  b: Vector | Float64Array,
+  bias: Vector | undefined,
+  u: Vector,
+  v: Vector,
+  first: number,
+  last: number,
+) {
+  const n = a.length;
+  for (let i = first; i < last; i++) {
+    const p = i * n;
+    let a0 = 0,
+      a1 = 0,
+      a2 = 0,
+      a3 = 0;
+    let b0 = 0,
+      b1 = 0,
+      b2 = 0,
+      b3 = 0;
+    for (let j = 0; j < n; j += 4) {
+      const w0 = w[p + j],
+        w1 = w[p + j + 1],
+        w2 = w[p + j + 2],
+        w3 = w[p + j + 3];
+      a0 += w0 * a[j];
+      a1 += w1 * a[j + 1];
+      a2 += w2 * a[j + 2];
+      a3 += w3 * a[j + 3];
+      b0 += w0 * b[j];
+      b1 += w1 * b[j + 1];
+      b2 += w2 * b[j + 2];
+      b3 += w3 * b[j + 3];
+    }
+    const add = bias?.[i] ?? 0;
+    u[i] = a0 + a1 + a2 + a3 + add;
+    v[i] = b0 + b1 + b2 + b3 + add;
+  }
+}
+
 export function residual(x: Vector, y: Vector) {
   for (let i = 0; i < x.length; i++) x[i] += y[i];
   return x;
@@ -186,11 +211,17 @@ export function projectRows(
   singles?: Uint8Array,
 ) {
   const n = inputs[0].length;
+  let pending = -1;
   for (let t = 0; t < inputs.length;) {
-    // Each sequence's final one to three tokens follow the same reduction
-    // order they would use in a separate projection.
+    // Pair tail tokens even across sequences. Their outputs are independent
+    // and each still uses the same reduction order as a single token.
     if (t + 3 >= inputs.length || singles?.[t]) {
-      linearRows(w, inputs[t], bias, outputs[t], first, last);
+      if (n % 4 !== 0) linearRows(w, inputs[t], bias, outputs[t], first, last);
+      else if (pending === -1) pending = t;
+      else {
+        pairedTokens(w, inputs[pending], inputs[t], bias, outputs[pending], outputs[t], first, last);
+        pending = -1;
+      }
       t++;
       continue;
     }
@@ -244,4 +275,5 @@ export function projectRows(
     }
     t += 4;
   }
+  if (pending !== -1) linearRows(w, inputs[pending], bias, outputs[pending], first, last);
 }

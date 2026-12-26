@@ -225,24 +225,32 @@ export function loadModel(path: string, maxBytes = 4 * 1024 ** 3, threads = 1) {
     });
   }
 
-  function step(ids: number[], check: () => void): Vector {
+  function step(ids: number[], check: () => void, needOutput = true) {
     const pos = history.length;
     if (pos + ids.length > maxContext) throw Error('Context full');
     const hidden = ids.map(row);
     const angles = ids.map((_, i) => rotation(size, pos + i, base, factors));
+    // A full group uses a different dot-product order from a tail token.
+    const finalGroup = ids.length % 4 === 0 ? 4 : 1;
+    const finalStart = needOutput ? ids.length - finalGroup : ids.length;
     for (const b of blocks) {
       check();
       const { queries: q, keys: k, values: v } = b.attentionInputs(hidden.map(b.before));
-      // Insert keys in sequence order so a query can only attend to its past.
-      const attended = q.map((query, i) => {
-        rotary(query, angles[i], arch === 'llama');
+      // Only the final group needs the last layer's output. Cache every
+      // key and value in order so each query still sees exactly its past.
+      const start = b === blocks[layers - 1] ? finalStart : 0;
+      const attended: Vector[] = [];
+      for (let i = 0; i < ids.length; i++) {
         rotary(k[i], angles[i], arch === 'llama');
         b.keys[pos + i] = k[i];
         b.values[pos + i] = v[i];
-        return attention(query, b.keys, b.values, size);
-      });
+        if (i < start) continue;
+        rotary(q[i], angles[i], arch === 'llama');
+        attended.push(attention(q[i], b.keys, b.values, size));
+      }
+      if (!attended.length) break;
       const out = b.output(attended);
-      const mid = hidden.map((x, i) => b.after(residual(x, out[i])));
+      const mid = out.map((x, i) => b.after(residual(hidden[start + i], x)));
       const up = b.up(mid);
       for (let i = 0; i < up.length; i++) {
         const u = up[i];
@@ -253,11 +261,11 @@ export function loadModel(path: string, maxBytes = 4 * 1024 ** 3, threads = 1) {
         up[i] = u.subarray(0, ff);
       }
       const down = b.down(up);
-      for (let i = 0; i < hidden.length; i++) residual(hidden[i], down[i]);
+      for (let i = 0; i < down.length; i++) residual(hidden[start + i], down[i]);
     }
     history.push(...ids);
     cursor = history.length;
-    return outputNorm!(hidden.at(-1)!);
+    if (needOutput) return outputNorm!(hidden.at(-1)!);
   }
 
   function truncate(length: number) {
@@ -272,9 +280,9 @@ export function loadModel(path: string, maxBytes = 4 * 1024 ** 3, threads = 1) {
     let common = 0;
     while (common < cursor && common < ids.length - 1 && history[common] === ids[common]) common++;
     truncate(common);
-    let result: Vector;
-    for (let i = common; i < ids.length; i += 16) result = step(ids.slice(i, i + 16), check);
-    return result!;
+    let i = common;
+    for (; i + 16 < ids.length; i += 16) step(ids.slice(i, i + 16), check, false);
+    return step(ids.slice(i), check)!;
   }
 
   function cachedEmbedding(ids: number[], check: () => void) {
@@ -391,7 +399,7 @@ export function loadModel(path: string, maxBytes = 4 * 1024 ** 3, threads = 1) {
         truncate(cursor);
         replay.length = Math.min(replay.length, index);
       }
-      return scoreAndRemember(index, step([id], check), candidates);
+      return scoreAndRemember(index, step([id], check)!, candidates);
     },
   };
 }
