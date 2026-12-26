@@ -8,6 +8,7 @@ import {
   StopBuffer,
   sample,
   generate,
+  generateParts,
   loadModel,
   inspectGGUF,
   validateOptions,
@@ -54,6 +55,59 @@ test('stop sequences span tokens and flush partial matches', () => {
   assert.deepEqual(b.push('cdef'), { text: '', done: true });
   assert.deepEqual(b.push('x'), { text: '', done: false });
   assert.equal(b.flush(), 'x');
+});
+test('stop matching keeps overlapping prefixes and chooses the earliest start within a piece', () => {
+  const b = new StopBuffer(['bc', 'ababcd', '🐣end']);
+  assert.deepEqual(b.push('hiababab'), { text: 'hiab', done: false });
+  assert.deepEqual(b.push('cd!'), { text: '', done: true });
+  assert.deepEqual(b.push('x🐣en'), { text: 'x', done: false });
+  assert.deepEqual(b.push('dmore'), { text: '', done: true });
+  assert.deepEqual(b.push('aba'), { text: '', done: false });
+  assert.equal(b.flush(), 'aba');
+  assert.deepEqual(b.push('bcd'), { text: '', done: true });
+  assert.equal(b.flush(), '');
+});
+test('long stop prefixes survive repeated mismatches and empty decoded pieces', () => {
+  const prefix = 'a'.repeat(4095);
+  const b = new StopBuffer([prefix + 'b', prefix + 'c']);
+  assert.deepEqual(b.push(prefix), { text: '', done: false });
+  assert.deepEqual(b.push(''), { text: '', done: false });
+  for (let i = 0; i < 32; i++) assert.deepEqual(b.push('a'), { text: 'a', done: false });
+  assert.deepEqual(b.push('c!'), { text: '', done: true });
+});
+test('incomplete UTF-8 at the end of a token respects stop boundaries', () => {
+  const model = {
+    maxContext: 8,
+    tokenizer: {
+      encode: () => [0],
+      end: new Set([1]),
+      tokenBytes: () => Uint8Array.of(65, 33, 0xe2),
+    },
+    logits: () => Float32Array.of(1),
+    next: () => Float32Array.of(0, 1),
+  };
+  for (const [stop, expected, reason] of [
+    ['!', 'A', 'stop'],
+    ['!�', 'A', 'stop'],
+    ['�', 'A!', 'stop'],
+    ['!x', 'A!�', 'length'],
+    [undefined, 'A!�', 'length'],
+  ]) {
+    const options = { num_predict: 1, temperature: 0, stop: stop ? [stop] : [] };
+    const stream = generateParts(model, 'prompt', options);
+    let text = '';
+    let item = stream.next();
+    while (!item.done) {
+      text += item.value.text;
+      item = stream.next();
+    }
+    assert.equal(text, expected);
+    assert.equal(item.value.done_reason, reason);
+    assert.equal(item.value.eval_count, 1);
+    // An end token should flush pending bytes just like the token limit.
+    const eos = generate(model, 'prompt', { ...options, num_predict: 2 });
+    assert.equal([...eos].join(''), expected);
+  }
 });
 test('sampler penalties, top-p and validation', () => {
   assert.equal(

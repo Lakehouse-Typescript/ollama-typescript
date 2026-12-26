@@ -234,31 +234,67 @@ export function chatPrompt(model: LanguageModel, messages: Message[], system = '
   throw Error('Unknown chat template. Use raw generation.');
 }
 
+// KMP fallback lengths let overlapping stops resume without rescanning prior
+// tokens. Stop strings are limited to 4096 UTF-16 code units.
+function stopFallback(stop: string) {
+  const fallback = new Uint16Array(stop.length);
+  for (let i = 1, n = 0; i < stop.length; i++) {
+    while (n && stop[i] !== stop[n]) n = fallback[n - 1];
+    if (stop[i] === stop[n]) n++;
+    fallback[i] = n;
+  }
+  return fallback;
+}
+
 export class StopBuffer {
   private pending = '';
-  constructor(private stops: string[]) {}
+  private readonly patterns: { stop: string; matched: number; fallback?: Uint16Array }[];
+  constructor(stops: string[]) {
+    this.patterns = stops.map((stop) => ({ stop, matched: 0 }));
+  }
   push(piece: string) {
-    this.pending += piece;
-    let first = this.pending.length,
-      hold = 0;
-    for (const stop of this.stops) {
-      const idx = this.pending.indexOf(stop);
-      if (idx >= 0) first = Math.min(first, idx);
-      for (let n = Math.min(this.pending.length, stop.length - 1); n > hold; n--) {
-        if (this.pending.endsWith(stop.slice(0, n))) {
-          hold = n;
+    if (!this.patterns.length || !piece) return { text: piece, done: false };
+    const length = this.pending.length + piece.length;
+    let first = length,
+      hold = 0,
+      longest = '';
+    for (const pattern of this.patterns) {
+      const { stop } = pattern;
+      let n = pattern.matched;
+      for (let i = 0; i < piece.length; i++) {
+        // Most stop strings never match a prefix. Build the table only on demand.
+        while (n && piece[i] !== stop[n]) {
+          const fallback = (pattern.fallback ??= stopFallback(stop));
+          n = fallback[n - 1];
+        }
+        if (piece[i] === stop[n]) n++;
+        if (n === stop.length) {
+          // Another stop can finish later in this piece but start earlier.
+          first = Math.min(first, this.pending.length + i + 1 - n);
           break;
         }
       }
+      pattern.matched = n;
+      if (n > hold) {
+        hold = n;
+        longest = stop;
+      }
     }
-    const done = first < this.pending.length;
-    const text = this.pending.slice(0, done ? first : this.pending.length - hold);
-    this.pending = done ? '' : this.pending.slice(text.length);
-    return { text, done };
+    if (first < length) return { text: (this.flush() + piece).slice(0, first), done: true };
+    // The held suffix is exactly a prefix of one stop. Reference that prefix
+    // directly so a growing match doesn't require copying the entire buffer.
+    const emit = length - hold;
+    const text =
+      emit <= this.pending.length
+        ? this.pending.slice(0, emit)
+        : this.pending + piece.slice(0, emit - this.pending.length);
+    this.pending = longest.slice(0, hold);
+    return { text, done: false };
   }
   flush() {
     const s = this.pending;
     this.pending = '';
+    for (const pattern of this.patterns) pattern.matched = 0;
     return s;
   }
 }
@@ -312,7 +348,7 @@ export function* generateParts(
   const constraint = format === undefined ? undefined : new JsonConstraint(format);
   const rng = random(options.seed),
     decoder = new TextDecoder(),
-    filter = new StopBuffer(options.stop ?? []);
+    filter = !constraint && options.stop?.length ? new StopBuffer(options.stop) : undefined;
   const limit = Math.min(options.num_ctx ?? model.maxContext, model.maxContext);
   const tokenizer = model.tokenizer;
   const ids = tokenizer.encode(prompt).slice(-(limit - 1));
@@ -326,7 +362,8 @@ export function* generateParts(
   const promptTime = process.hrtime.bigint();
   const prompt_eval_count = ids.length;
   let eval_count = 0,
-    stopped = false;
+    stopped = false,
+    endToken = false;
   const pending: Logprob[] = [];
   let emittedBytes = 0;
   function part(text: string): GenerationPart {
@@ -345,7 +382,7 @@ export function* generateParts(
     const id = sample(logprobs ? logits.slice() : logits, ids, options, rng, selection);
     eval_count++;
     if (tokenizer.end.has(id)) {
-      stopped = true;
+      endToken = true;
       break;
     }
     ids.push(id);
@@ -353,7 +390,7 @@ export function* generateParts(
     constraint?.advance(bytes);
     if (logprobs) pending.push(probability(model, logits, id, top_logprobs));
     const decoded = decoder.decode(bytes, { stream: true });
-    const piece = constraint ? { text: decoded, done: constraint.finished } : filter.push(decoded);
+    const piece = filter?.push(decoded) ?? { text: decoded, done: constraint?.finished };
     if (piece.text) yield part(piece.text);
     if (piece.done) {
       stopped = true;
@@ -366,10 +403,17 @@ export function* generateParts(
   }
   if (constraint && !constraint.complete)
     throw Error('JSON output incomplete. Increase num_predict or num_ctx.');
-  const rest = filter.flush() + decoder.decode();
-  if (rest) yield part(rest);
+  // Bytes buffered after a stop belong to the discarded suffix. Otherwise
+  // the decoder's final character can itself complete a stop sequence.
+  if (!stopped) {
+    const tail = decoder.decode();
+    const last = filter?.push(tail) ?? { text: tail, done: false };
+    stopped = last.done;
+    const rest = last.text + (filter?.flush() ?? '');
+    if (rest) yield part(rest);
+  }
   return {
-    done_reason: stopped || constraint?.complete ? ('stop' as const) : ('length' as const),
+    done_reason: stopped || endToken || constraint?.complete ? ('stop' as const) : ('length' as const),
     prompt_eval_count,
     eval_count,
     prompt_eval_duration: Number(promptTime - start),
