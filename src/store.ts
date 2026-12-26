@@ -63,7 +63,7 @@ const missing = (e: unknown) => (e as NodeJS.ErrnoException).code === 'ENOENT';
 const checksum = (text: string) => createHash('sha256').update(text).digest('hex');
 export class ModelStore {
   constructor(
-    readonly root = process.env.OLLAMA_TS_MODELS ?? join(homedir(), '.ollama-typescript', 'models'),
+    readonly root = process.env.OLLAMA_TS_MODELS || process.env.OLLAMA_MODELS || join(homedir(), '.ollama-typescript', 'models'),
     readonly registry = 'https://registry.ollama.ai',
     readonly maxBlobBytes = 8 * 1024 ** 3,
   ) {}

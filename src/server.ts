@@ -174,7 +174,8 @@ async function inference(
     bad('Generation controls require chat or generate');
   if (embed) {
     const input = legacy ? body.prompt : body.input;
-    job.input = Array.isArray(input) ? input.map((v) => string(v, 'input')) : [string(input, 'input')];
+    if (path === '/api/embed' && input === '') job.input = [];
+    else job.input = Array.isArray(input) ? input.map((v) => string(v, 'input')) : [string(input, 'input')];
     if (job.input.length > 1024) bad('At most 1024 inputs per request');
     job.truncate = bool(body.truncate, true);
     if (body.dimensions !== undefined) job.dimensions = body.dimensions as number;

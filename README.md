@@ -145,7 +145,8 @@ try {
 
 The default address is `http://127.0.0.1:11434`. Set `OLLAMA_HOST` or
 `--host` for the CLI. Keep this unauthenticated service on a trusted local
-interface. Set `OLLAMA_TS_MODELS` to choose a store directory. The default is
+interface. Set `OLLAMA_TS_MODELS` to choose a store directory.
+If unset, the store uses `OLLAMA_MODELS`. The default is
 `~/.ollama-typescript/models`. The server supports asynchronous disposal.
 
 ## Development

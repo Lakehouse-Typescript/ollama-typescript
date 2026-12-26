@@ -78,6 +78,8 @@ test('chat, generate, worker reuse, concurrency and idle expiry', async (t) => {
 });
 test('batch embeddings, dimensions and truncation', async (t) => {
   const { client } = await setup(t);
+  for (const input of ['', []]) assert.deepEqual((await client.embed({ model, input })).embeddings, []);
+  assert.deepEqual((await client.embed({ model, input: [''] })).embeddings, [[]]);
   const r = await client.embed({ model, input: ['abc', 'def'], dimensions: 2 });
   assert.equal(r.prompt_eval_count, 6);
   assert.equal(r.embeddings.length, 2);
@@ -289,4 +291,21 @@ test('removing a resident tag retires only that tag and keeps its copies usable'
   await client.delete({ model });
   assert.deepEqual((await client.ps()).models, []);
   assert.equal((await client.generate({ ...req, model: 'copy' })).response, 'aaaa');
+});
+
+test('explicit model directory takes priority over TS and upstream environment variables', () => {
+  const saved = { ...process.env };
+  try {
+    delete process.env.OLLAMA_TS_MODELS;
+    process.env.OLLAMA_MODELS = 'upstream';
+    assert.equal(new ModelStore().root, 'upstream');
+    process.env.OLLAMA_TS_MODELS = 'custom';
+    assert.equal(new ModelStore().root, 'custom');
+    assert.equal(new ModelStore('explicit').root, 'explicit');
+  } finally {
+    for (const key of ['OLLAMA_TS_MODELS', 'OLLAMA_MODELS']) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+  }
 });
