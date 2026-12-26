@@ -9,21 +9,23 @@ dependencies.
 
 ## Quick start
 
+The installed command is `ollama`. Its aliases are `ollama-ts` and `ollama-typescript`.
+
 Install the CLI and library in your project and start the local server.
 
 ```sh
 npm install ollama-typescript
-npx ollama-ts serve
+npx ollama serve
 ```
 
 In another terminal in the same directory, run a small chat model. The first
 run downloads and verifies the model from the public Ollama registry.
 
 ```sh
-npx ollama-ts run smollm2:135m --temperature 0 --num-predict 24 "What is the capital of France?"
+npx ollama run smollm2:135m --temperature 0 --num-predict 24 "What is the capital of France?"
 ```
 
-Run `npx ollama-ts run smollm2:135m` to start an interactive chat. Use
+Run `npx ollama run smollm2:135m` to start an interactive chat. Use
 `/clear` for a fresh conversation and `/bye` to exit. Pipe text into `run` for
 a single reply. Use `--raw` to supply the complete prompt.
 
@@ -38,7 +40,7 @@ The engine expands weights to float32 at load time. Short prompts and concise
 replies work well on a CPU.
 
 The server uses up to four CPU threads by default. Set a thread count with
-`npx ollama-ts serve --threads 2` or `startServer({ threads: 2 })`.
+`npx ollama serve --threads 2` or `startServer({ threads: 2 })`.
 Threads share a single copy of the weights. Choose one thread to leave
 more CPU time for other applications.
 
@@ -75,7 +77,7 @@ Use a JSON Schema to constrain the model as it generates each token.
 The example limits the capital to three candidate cities.
 
 ```sh
-npx ollama-ts run smollm2:135m --temperature 0 --format node_modules/ollama-typescript/examples/capital.schema.json "Return JSON with the capital of France."
+npx ollama run smollm2:135m --temperature 0 --format node_modules/ollama-typescript/examples/capital.schema.json "Return JSON with the capital of France."
 node node_modules/ollama-typescript/examples/structured.mjs
 ```
 
@@ -100,8 +102,8 @@ for a mandatory call or use the default `'auto'` for a call or direct answer.
 ## Compute embeddings
 
 ```sh
-npx ollama-ts pull all-minilm
-npx ollama-ts embed all-minilm "A cat sleeps on the sofa."
+npx ollama pull all-minilm
+npx ollama embed all-minilm "A cat sleeps on the sofa."
 node node_modules/ollama-typescript/examples/similarity.mjs
 ```
 
@@ -120,10 +122,10 @@ PARAMETER num_predict 40
 ```
 
 ```sh
-npx ollama-ts create concise -f Modelfile
-npx ollama-ts run concise "How does a compass work?"
-npx ollama-ts show concise
-npx ollama-ts stop concise
+npx ollama create concise -f Modelfile
+npx ollama run concise "How does a compass work?"
+npx ollama show concise
+npx ollama stop concise
 ```
 
 For local weights, use `FROM ./model.gguf` with a supported GGUF file.

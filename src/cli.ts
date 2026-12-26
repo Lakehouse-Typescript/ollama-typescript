@@ -9,7 +9,12 @@ import { Ollama, OllamaError, type Message, type Options, type OutputFormat } fr
 import { parseModelfile } from './modelfile.js';
 import { startServer } from './server.js';
 
-const help = `ollama-ts <command> [options]
+const invokedName = process.argv[1]?.split(/[\\/]/).pop();
+const cliName = invokedName === "ollama-ts" || invokedName === "ollama-typescript"
+  ? invokedName
+  : "ollama";
+
+const help = `Usage: ${cliName} <command> [options]
 
   serve [--threads N]         Start the local server
   pull MODEL                  Download and verify a model
@@ -25,7 +30,11 @@ const help = `ollama-ts <command> [options]
 
 Use --host http://127.0.0.1:11434 or OLLAMA_HOST to select the server.
 Use --format json or --format schema.json to constrain the reply.
-Generation flags: --raw, --temperature N, --seed N, --num-predict N, --num-ctx N`;
+Generation flags: --raw, --temperature N, --seed N, --num-predict N, --num-ctx N
+
+Options:
+  -h, --help  Show this help
+  --version   Print the version`;
 
 async function main() {
   const {
@@ -84,7 +93,7 @@ async function main() {
       );
     return;
   }
-  if (!name) throw Error('Expected a model name. See ollama-ts --help');
+  if (!name) throw Error(`Expected a model name. See ${cliName} --help`);
   const model = name;
   async function pull() {
     for await (const e of await client.pull({ model, stream: true })) {
@@ -125,7 +134,7 @@ async function main() {
     case 'embed':
       break;
     default:
-      throw Error('Unknown command ' + cmd + '. See ollama-ts --help');
+      throw Error('Unknown command ' + cmd + `. See ${cliName} --help`);
   }
   const format: OutputFormat | undefined =
     v.format === undefined
@@ -189,8 +198,13 @@ async function main() {
   }
 }
 main().catch((e) => {
-  console.error(
-    e.cause?.code === 'ECONNREFUSED' ? 'Connection refused. Start ollama-ts serve.' : e.message,
-  );
+  if (e instanceof Error && "code" in e && e.code === "ERR_PARSE_ARGS_UNKNOWN_OPTION") {
+    const message = e.message.split(". To specify a positional argument")[0];
+    console.error(`${cliName}: ${message}\nRun ${cliName} --help for usage.`);
+  } else {
+    console.error(
+      e.cause?.code === 'ECONNREFUSED' ? `Connection refused. Start ${cliName} serve.` : e.message,
+    );
+  }
   process.exitCode = 1;
 });
