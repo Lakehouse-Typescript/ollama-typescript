@@ -115,3 +115,31 @@ test('top-k filtering keeps the same order as a full probability sort', () => {
     }
   }
 });
+
+test('wide and unlimited sampling match stable score order with ties and grammar filters', () => {
+  // Nonzero byte offset, signed zero, subnormals, near ties and masked logits.
+  const scores = new Float32Array(4100).subarray(3);
+  const values = [0, -0, -1e-43, 1e-43, -1, 1, 1.0000002, -Infinity];
+  for (let i = 0; i < scores.length; i++)
+    scores[i] = i % 3 ? values[i % values.length] : Math.sin(0.41 * i);
+  const original = scores.slice();
+  const ids = Array.from(scores.keys());
+  const reversed = ids.filter((i) => i % 2).reverse();
+  for (const selection of [undefined, reversed, (i) => i % 3 !== 0, (i) => i < 1023]) {
+    const eligible = typeof selection === 'function' ? ids.filter(selection) : selection ?? ids;
+    const sorted = eligible.slice().sort((a, b) => scores[b] - scores[a]);
+    for (const top_k of [257, 1024, 0, 10000]) {
+      const order = sorted.slice(0, top_k || sorted.length);
+      const probs = order.map((i) => Math.exp((scores[i] - scores[order[0]]) / 2));
+      const total = probs.reduce((a, b) => a + b);
+      for (const draw of [0, 0.01, 0.17, 0.5, 0.72, 0.91, 0.999999]) {
+        let mass = total * draw;
+        const index = probs.findIndex((p) => (mass -= p) <= 0);
+        const opts = { temperature: 2, top_k, top_p: 1 };
+        assert.equal(sample(scores, [], opts, () => draw, selection), order[index]);
+      }
+    }
+  }
+  assert.deepEqual(scores, original);
+  assert.throws(() => sample(scores, [], { top_k: 0 }, Math.random, () => false), /No valid/);
+});

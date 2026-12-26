@@ -80,6 +80,59 @@ function allowedTokens(tokenizer: LanguageModel['tokenizer'], constraint: JsonCo
   return ids.filter(allowed).sort((a, b) => a - b);
 }
 
+// Stable high-to-low order for large or unbounded top_k. Equal scores must
+// retain candidate order because the same random draw should pick the same id.
+function rankTokens(logits: Float32Array, candidates?: number[], allowed?: (id: number) => boolean) {
+  const length = candidates?.length ?? logits.length;
+  let order = new Uint32Array(length);
+  let count = 0;
+  for (let j = 0; j < length; j++) {
+    const id = candidates ? candidates[j] : j;
+    if (!allowed || allowed(id)) order[count++] = id;
+  }
+  order = order.subarray(0, count);
+  // Avoid vocabulary-sized scratch space for a sparse grammar.
+  const compare = (a: number, b: number) => logits[b] - logits[a];
+  if (count < 1024 || count * 32 < logits.length) return order.sort(compare);
+
+  // Map IEEE 754 bits to ascending unsigned keys. Positive scores run in
+  // reverse bit order, negatives already have increasing magnitude. Tie ±0.
+  const bits = new Uint32Array(logits.buffer, logits.byteOffset, logits.length);
+  const keys = new Uint32Array(logits.length);
+  const low = new Uint32Array(2048),
+    mid = new Uint32Array(2048),
+    high = new Uint32Array(1024);
+  for (let j = 0; j < count; j++) {
+    const id = order[j];
+    if (Number.isNaN(logits[id])) return Array.from(order).sort(compare);
+    const word = logits[id] === 0 ? 0 : bits[id];
+    const key = word >>> 31 ? word : ~word & 0x7fffffff;
+    keys[id] = key;
+    low[key & 2047]++;
+    mid[(key >>> 11) & 2047]++;
+    high[key >>> 22]++;
+  }
+
+  // Three stable counting passes, least significant digit first.
+  let scratch = new Uint32Array(count);
+  let shift = 0;
+  for (const offsets of [low, mid, high]) {
+    let start = 0;
+    for (let i = 0; i < offsets.length; i++) {
+      const size = offsets[i];
+      offsets[i] = start;
+      start += size;
+    }
+    for (let i = 0; i < count; i++) {
+      const id = order[i];
+      scratch[offsets[(keys[id] >>> shift) & 2047]++] = id;
+    }
+    [order, scratch] = [scratch, order];
+    shift += 11;
+  }
+  return order;
+}
+
 export function sample(
   logits: Float32Array,
   history: number[],
@@ -124,23 +177,22 @@ export function sample(
     return best;
   }
   // Most requests only need a few dozen candidates out of a large vocabulary.
-  const order: number[] = [];
+  let order: number[] | Uint32Array;
   if (top_k > 0 && top_k <= 256) {
+    order = [];
+    let cutoff = -Infinity;
     for (let j = 0; j < length; j++) {
       const i = candidates ? candidates[j] : j;
-      if (order.length === top_k && logits[i] <= logits[order[top_k - 1]]) continue;
+      if (logits[i] <= cutoff && order.length === top_k) continue;
       if (allowed && !allowed(i)) continue;
       let pos = order.length;
       while (pos > 0 && logits[i] > logits[order[pos - 1]]) pos--;
       order.splice(pos, 0, i);
       if (order.length > top_k) order.pop();
+      if (order.length === top_k) cutoff = logits[order[top_k - 1]];
     }
   } else {
-    for (let j = 0; j < length; j++) {
-      const i = candidates ? candidates[j] : j;
-      if (!allowed || allowed(i)) order.push(i);
-    }
-    order.sort((a, b) => logits[b] - logits[a]);
+    order = rankTokens(logits, candidates, allowed);
   }
   const best = order[0];
   if (!Number.isFinite(logits[best])) throw Error('No valid next token');

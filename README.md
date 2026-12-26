@@ -177,5 +177,9 @@ cached model's vocabulary without loading its weights. It reports the median
 of seven warm runs on a short prompt, repeated prose, source code, a run of
 one character and a long word with varied letters.
 
+After building, run `node scripts/benchmark-sampling.mjs` to measure token
+selection alone. It reports the median of 21 warm draws at each `top_k`
+setting using 151,936 synthetic scores. No model download is needed.
+
 See [FEATURES.md](FEATURES.md) for supported endpoints, model layouts, and
 runtime limits.
