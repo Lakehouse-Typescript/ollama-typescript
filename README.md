@@ -171,5 +171,11 @@ five warm runs. Each run measures a fresh prompt followed by an identical
 retry, including up to five decode steps for language models. Compare one
 and four threads on the same machine to choose a setting.
 
+To measure tokenization separately, run `npm run build` followed by
+`node scripts/benchmark-tokenizer.mjs smollm2:135m`. The script reads a
+cached model's vocabulary without loading its weights. It reports the median
+of seven warm runs on a short prompt, repeated prose, source code, a run of
+one character and a long word with varied letters.
+
 See [FEATURES.md](FEATURES.md) for supported endpoints, model layouts, and
 runtime limits.

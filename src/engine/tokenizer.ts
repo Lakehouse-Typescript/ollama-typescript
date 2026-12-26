@@ -71,6 +71,8 @@ export class Tokenizer {
   encode(text: string, special = true): number[] {
     if (this.bert) return [this.bos, ...this.wordPiece(text), this.eos];
     const ids: number[] = [];
+    // Reuse spans in this result only. Never retain prompt text between requests.
+    const seen = text.length >= 64 ? new Map<string, [number, number]>() : undefined;
     const parts = special && this.specials ? text.split(this.specials) : [text];
     const pattern = this.pre.startsWith('qwen') ? qwen : this.pre === 'llama-bpe' ? llama3 : gpt;
     for (let i = 0; i < parts.length; i++) {
@@ -81,12 +83,21 @@ export class Tokenizer {
       const chunks = this.pre === 'smollm' ? parts[i].split(/(\p{N})/u) : [parts[i]];
       for (const chunk of chunks)
         for (const [word] of chunk.matchAll(pattern)) {
-          const symbols = Array.from(Buffer.from(word), (b) => alphabet[b]);
+          const hit = seen?.get(word);
+          if (hit) {
+            for (let j = hit[0]; j < hit[1]; j++) ids.push(ids[j]);
+            continue;
+          }
+          const start = ids.length;
+          const bytes = Buffer.from(word);
+          const symbols = new Array<string>(bytes.length);
+          for (let j = 0; j < bytes.length; j++) symbols[j] = alphabet[bytes[j]];
           for (const token of this.merge(symbols)) {
             const id = this.ids.get(token);
             if (id === undefined) throw Error('Missing BPE token');
             ids.push(id);
           }
+          if (seen && seen.size < 4096) seen.set(word, [start, ids.length]);
         }
     }
     if (this.addBos && ids[0] !== this.bos) ids.unshift(this.bos);
@@ -148,8 +159,66 @@ export class Tokenizer {
           j++;
         } else symbols[write++] = symbols[j];
       }
+      // Scans stay cheap on runs that shrink rapidly. Switch to indexed
+      // pairs when a long word loses less than an eighth of its symbols.
+      const previous = symbols.length;
       symbols.length = write;
+      if (write >= 64 && previous - write < previous / 8) return this.mergeLong(symbols);
     }
+    return symbols;
+  }
+
+  // On long words, track the best pair in each range. Merging a pair
+  // changes only the two adjacent boundaries, not the rest of the word.
+  private mergeLong(symbols: string[]) {
+    const n = symbols.length;
+    const prev = new Int32Array(n),
+      next = new Int32Array(n);
+    let base = 1;
+    while (base < n) base *= 2;
+    const none = 0xffffffff;
+    const tree = new Uint32Array(base * 2).fill(none);
+    const rank = (i: number) =>
+      next[i] === n ? none : (this.ranks.get(symbols[i] + ' ' + symbols[next[i]]) ?? none);
+    for (let i = 0; i < n; i++) {
+      prev[i] = i - 1;
+      next[i] = i + 1;
+      tree[base + i] = rank(i);
+    }
+    for (let i = base - 1; i > 0; i--) tree[i] = Math.min(tree[2 * i], tree[2 * i + 1]);
+
+    function update(i: number, value: number) {
+      let node = base + i;
+      while (tree[node] !== value) {
+        tree[node] = value;
+        if (node === 1) break;
+        node >>= 1;
+        value = Math.min(tree[2 * node], tree[2 * node + 1]);
+      }
+    }
+
+    // Process one rank left to right, skipping overlapping matches.
+    // Newly formed pairs start at or before i, so wait until the next round.
+    function mergeRank(node: number, best: number) {
+      if (tree[node] !== best) return;
+      if (node < base) {
+        mergeRank(2 * node, best);
+        mergeRank(2 * node + 1, best);
+        return;
+      }
+      const i = node - base,
+        j = next[i];
+      symbols[i] += symbols[j];
+      next[i] = next[j];
+      if (next[i] < n) prev[next[i]] = i;
+      update(j, none);
+      update(i, rank(i));
+      if (prev[i] >= 0) update(prev[i], rank(prev[i]));
+    }
+    while (tree[1] !== none) mergeRank(1, tree[1]);
+    let write = 0;
+    for (let i = 0; i < n; i = next[i]) symbols[write++] = symbols[i];
+    symbols.length = write;
     return symbols;
   }
 
