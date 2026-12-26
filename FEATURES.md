@@ -135,8 +135,10 @@ output position. Embedding requests truncate long inputs by default. Set
 
 ## Runtime and storage
 
-The server queues up to 32 requests including the running request. One model
-worker coordinates inference. It uses up to four CPU threads by default,
+The server accepts up to 32 inference requests including the running request.
+If a client disconnects while waiting, its slot becomes available immediately.
+Remaining requests run in arrival order. A full queue returns HTTP 503.
+One model worker coordinates inference. It uses up to four CPU threads by default,
 including itself, and shares weights across them. Set `--threads` on `serve`
 or `threads` in `startServer` to choose a count from 1 to 32. Small operations
 run on the coordinating thread. The server reuses shared prompt prefixes

@@ -36,7 +36,8 @@ export class Runtime {
   private active?: RunningModel;
   private capacity = 0;
   private timer?: NodeJS.Timeout;
-  private tail = Promise.resolve();
+  private readonly waiting = new Set<() => void>();
+  private busy = false;
   private pending = 0;
   private closed = false;
   constructor(
@@ -54,17 +55,60 @@ export class Runtime {
     this.worker = undefined;
     return worker?.terminate();
   }
-  // Queue removal behind any in-flight generation using the old manifest.
-  retire(model: StoredModel) {
-    this.tail = this.tail.then(async () => {
-      if (this.active?.name === model.name && this.active.digest === model.digest) await this.unload();
+  // A Set preserves FIFO order and lets a disconnected waiter leave immediately.
+  // Only inference requests (with a signal) count toward the admission limit.
+  private acquire(signal?: AbortSignal) {
+    if (signal) {
+      signal.throwIfAborted();
+      if (this.closed) throw new HttpError(503, 'Server closing');
+      if (this.pending >= 32) throw new HttpError(503, 'Inference queue full');
+      this.pending++;
+    }
+    if (!this.busy) {
+      this.busy = true;
+      return;
+    }
+    return new Promise<void>((resolve, reject) => {
+      if (!signal) {
+        this.waiting.add(resolve);
+        return;
+      }
+      const start = () => {
+        signal.removeEventListener('abort', abort);
+        resolve();
+      };
+      const abort = () => {
+        this.waiting.delete(start);
+        this.pending--;
+        reject(signal.reason);
+      };
+      this.waiting.add(start);
+      signal.addEventListener('abort', abort, { once: true });
     });
-    return this.tail;
+  }
+  private release() {
+    const next = this.waiting.values().next().value;
+    if (!next) {
+      this.busy = false;
+      return;
+    }
+    this.waiting.delete(next);
+    next();
+  }
+  // Queue removal behind any in-flight generation using the old manifest.
+  async retire(model: StoredModel) {
+    await this.acquire();
+    try {
+      if (this.active?.name === model.name && this.active.digest === model.digest) await this.unload();
+    } finally {
+      this.release();
+    }
   }
   async close() {
     this.closed = true;
     await this.unload();
-    await this.tail;
+    await this.acquire();
+    this.release();
   }
   async run(
     model: StoredModel,
@@ -73,14 +117,7 @@ export class Runtime {
     signal: AbortSignal,
     onChunk: (s: Chunk) => void,
   ): Promise<Result> {
-    if (this.pending >= 32) throw new HttpError(503, 'Inference queue full');
-    this.pending++;
-    const previous = this.tail;
-    let release!: () => void;
-    this.tail = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    await previous;
+    await this.acquire(signal);
     let started = false;
     try {
       signal.throwIfAborted();
@@ -164,7 +201,7 @@ export class Runtime {
       throw e;
     } finally {
       this.pending--;
-      release();
+      this.release();
     }
   }
   private expire() {
