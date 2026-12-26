@@ -61,9 +61,13 @@ for await (const part of stream) process.stdout.write(part.message.content);
 ```
 
 The client returns one response by default. Set `stream: true` for an async
-iterator. Pass an `AbortSignal` as `signal` to cancel a request. The client
-also connects to an existing Ollama server. The client-only import uses the
-standard Fetch and Streams APIs.
+iterator. Break out of the loop or call `await stream.return()` to stop early.
+This releases the response even before the first read and ends a waiting
+`next()` with `done: true`. To reject a waiting read with a cancellation
+reason, pass an `AbortSignal` as `signal` and abort it.
+
+The client also connects to an existing Ollama server. The client-only
+import uses the standard Fetch and Streams APIs.
 
 ## Generate structured JSON
 

@@ -32,36 +32,79 @@ type Streaming<T> = T & { stream: true };
 type Single<T> = T & { stream?: false };
 type JSONRecord = Record<string, unknown>;
 
-async function* records<T>(response: Response, progress: boolean): AsyncGenerator<T> {
-  if (!response.body) throw new OllamaError('Empty response body', response.status);
-  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
-  let buffer = '';
+function parseRecord(line: string, status: number): JSONRecord {
+  let value: JSONRecord;
   try {
-    while (true) {
-      const res = await reader.read();
-      buffer += res.value ?? '';
-      const lines = buffer.split('\n');
-      buffer = res.done ? '' : lines.pop()!;
-      for (const line of lines) {
-        if (!line.trim()) continue;
-        let value: JSONRecord;
-        try {
-          value = JSON.parse(line);
-        } catch {
-          throw new OllamaError('Invalid NDJSON response', response.status);
-        }
-        if (!value || typeof value !== 'object' || Array.isArray(value))
-          throw new OllamaError('Invalid NDJSON response', response.status);
-        if (value.error) throw new OllamaError(String(value.error), response.status);
-        yield value as T;
-        if (progress ? value.status === 'success' : value.done === true) return;
-      }
-      if (res.done) throw new OllamaError('Stream ended before the final record', response.status);
-    }
-  } finally {
-    await reader.cancel().catch(() => {});
-    reader.releaseLock();
+    value = JSON.parse(line);
+  } catch {
+    throw new OllamaError('Invalid NDJSON response', status);
   }
+  if (!value || typeof value !== 'object' || Array.isArray(value))
+    throw new OllamaError('Invalid NDJSON response', status);
+  if (value.error) throw new OllamaError(String(value.error), status);
+  return value;
+}
+
+function records<T>(response: Response, progress: boolean, signal?: AbortSignal): AsyncGenerator<T> {
+  const reader = response.body?.getReader();
+  let closed = false;
+  function close() {
+    if (closed) return;
+    closed = true;
+    signal?.removeEventListener('abort', close);
+    // Cancel settles pending reads synchronously. A transport's own cleanup
+    // may take longer and must not hold up the last record or return().
+    void reader?.cancel().catch(() => {});
+    reader?.releaseLock();
+  }
+  if (signal?.aborted) close();
+  else signal?.addEventListener('abort', close, { once: true });
+
+  async function* read(): AsyncGenerator<T> {
+    const decoder = new TextDecoder();
+    let buffer = '';
+    try {
+      signal?.throwIfAborted();
+      if (!reader) throw new OllamaError('Empty response body', response.status);
+      while (true) {
+        const { value, done } = await reader.read();
+        signal?.throwIfAborted();
+        if (closed) return;
+        // Split only new text so fragmented records don't rescan the prefix.
+        const lines = decoder.decode(value, { stream: !done }).split('\n');
+        lines[0] = buffer + lines[0];
+        buffer = done ? '' : lines.pop()!;
+        for (const line of lines) {
+          if (!line.trim()) continue;
+          const record = parseRecord(line, response.status);
+          const final = progress ? record.status === 'success' : record.done === true;
+          if (final) close();
+          yield record as T;
+          if (final) return;
+          signal?.throwIfAborted();
+          if (closed) return;
+        }
+        if (done) throw new OllamaError('Stream ended before the final record', response.status);
+      }
+    } finally {
+      close();
+    }
+  }
+
+  // A generator queues return/throw behind next(), and never enters finally
+  // if it hasn't started. Cancel the reader before delegating either operation.
+  const iterator = read();
+  const finish = iterator.return.bind(iterator);
+  const fail = iterator.throw.bind(iterator);
+  iterator.return = (value) => {
+    close();
+    return finish(value);
+  };
+  iterator.throw = (error) => {
+    close();
+    return fail(error);
+  };
+  return iterator;
 }
 
 export class Ollama {
@@ -104,7 +147,7 @@ export class Ollama {
   ) {
     const { signal, stream = false, ...body } = req;
     const res = await this.send(path, 'POST', JSON.stringify({ ...body, stream }), signal);
-    return stream ? records<T>(res, progress) : ((await res.json()) as T);
+    return stream ? records<T>(res, progress, signal) : ((await res.json()) as T);
   }
   version() {
     return this.json<{ version: string }>('version');
