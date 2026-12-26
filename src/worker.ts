@@ -27,17 +27,19 @@ port.on('message', (job: Job) => {
         dimensions !== undefined &&
         (!Number.isInteger(dimensions) || dimensions < 1 || dimensions > model.dim)
       )
-        throw Error('Invalid embedding dimensions');
+        return port.postMessage({ invalidInput: 'Invalid embedding dimensions' });
       let prompt_eval_count = 0;
-      const sequences = input.map((text) => {
+      const sequences: number[][] = [];
+      for (const text of input) {
         let ids = model.tokenizer.encode(text);
         if (ids.length > limit) {
-          if (job.truncate === false) throw Error('Input exceeds the context length');
+          if (job.truncate === false)
+            return port.postMessage({ invalidInput: 'Input exceeds the context length' });
           ids = model.bert ? [...ids.slice(0, limit - 1), ids.at(-1)!] : ids.slice(0, limit);
         }
         prompt_eval_count += ids.length;
-        return ids;
-      });
+        sequences.push(ids);
+      }
       const vectors = model.bert
         ? model.embedBatch(sequences)
         : sequences.map((ids) => (ids.length ? model.embed(ids) : []));

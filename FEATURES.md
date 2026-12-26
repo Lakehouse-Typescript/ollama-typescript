@@ -132,6 +132,8 @@ Model parameters override engine defaults. Request options take priority.
 Generation retains the most recent prompt tokens and reserves at least one
 output position. Embedding requests truncate long inputs by default. Set
 `truncate: false` to receive an error when an input exceeds the context.
+If a request reuses the resident model, rejecting an oversized input or
+invalid embedding dimensions preserves the model and its original idle deadline.
 
 ## Runtime and storage
 

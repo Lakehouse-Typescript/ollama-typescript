@@ -29,6 +29,7 @@ interface Reply {
   ready?: number;
   chunk?: Chunk;
   result?: Result;
+  invalidInput?: string;
   error?: string;
 }
 export class Runtime {
@@ -118,11 +119,11 @@ export class Runtime {
     onChunk: (s: Chunk) => void,
   ): Promise<Result> {
     await this.acquire(signal);
-    let started = false;
+    let unloadOnError = false;
     try {
       signal.throwIfAborted();
       if (this.closed) throw new HttpError(503, 'Server closing');
-      started = true;
+      unloadOnError = true;
       clearTimeout(this.timer);
       if (!ms && !job.prompt && !job.messages?.length && !job.input) {
         if (this.active?.name === model.name) await this.unload();
@@ -133,6 +134,7 @@ export class Runtime {
       if (this.active?.digest !== model.digest) await this.unload();
       signal.throwIfAborted();
       if (this.closed) throw new HttpError(503, 'Server closing');
+      const previous = this.active;
       const cached = !!this.worker;
       const worker = (this.worker ??= new Worker(new URL('./worker.js', import.meta.url), {
         workerData: { path: this.store.blob(model.blob), maxBytes: this.maxBytes, threads: this.threads },
@@ -177,7 +179,16 @@ export class Runtime {
         };
         const receive = (m: Reply) => {
           if (m.ready !== undefined) startJob(m.ready);
-          else if (m.error) fail(Error(m.error));
+          else if (m.invalidInput) {
+            // No inference ran. Restore the original tag, context and idle deadline
+            // only if this worker was already resident before the request.
+            if (previous && this.worker === worker) {
+              this.active = previous;
+              this.expire();
+              unloadOnError = false;
+            }
+            fail(Error(m.invalidInput));
+          } else if (m.error) fail(Error(m.error));
           else if (m.chunk !== undefined) onChunk(m.chunk);
           else if (m.result) {
             cleanup();
@@ -197,7 +208,7 @@ export class Runtime {
       }
       return result;
     } catch (e) {
-      if (started) await this.unload();
+      if (unloadOnError) await this.unload();
       throw e;
     } finally {
       this.pending--;

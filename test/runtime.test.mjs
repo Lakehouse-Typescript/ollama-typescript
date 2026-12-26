@@ -15,6 +15,27 @@ async function inference(t) {
   return { runtime, model, run };
 }
 
+test('rejected embeddings neither extend nor cancel an existing idle deadline', async (t) => {
+  const { runtime, model } = await inference(t);
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+  const run = (input, ms) =>
+    runtime.run(
+      model,
+      { input, system: '', options: { num_ctx: 4 }, truncate: false },
+      ms,
+      new AbortController().signal,
+      () => {},
+    );
+  await run(['a'], 1000);
+  const resident = runtime.list();
+  t.mock.timers.tick(800);
+  await assert.rejects(run(['a', 'too long'], Infinity), { status: 400 });
+  t.mock.timers.tick(199);
+  assert.deepEqual(runtime.list(), resident);
+  t.mock.timers.tick(1);
+  assert.deepEqual(runtime.list(), []);
+});
+
 test('queued cancellations immediately free all 31 waiting slots', async (t) => {
   const { run } = await inference(t);
   const first = run();

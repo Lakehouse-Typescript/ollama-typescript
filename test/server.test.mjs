@@ -88,6 +88,38 @@ test('batch embeddings, dimensions and truncation', async (t) => {
   await assert.rejects(client.embed({ model, input: 'a'.repeat(150), truncate: false }), /context/);
   assert.equal((await client.embeddings({ model, prompt: 'hi' })).embedding.length, 4);
 });
+test('rejected embeddings preserve the resident model, context and expiry', async (t) => {
+  const { client, post, store } = await setup(t);
+  const blob = t.mock.method(store, 'blob');
+  await client.copy({ source: model, destination: 'alias' });
+  await client.generate({ model, keep_alive: -1, options: { num_ctx: 16 } });
+  const resident = await client.ps();
+  const response = await post('/v1/embeddings', { model: 'alias', input: 'abc', dimensions: 5 });
+  assert.equal(response.status, 400);
+  assert.equal((await response.json()).error.message, 'Invalid embedding dimensions');
+  assert.deepEqual(await client.ps(), resident);
+
+  await assert.rejects(
+    client.embed({ model, input: ['ok', 'too long'], options: { num_ctx: 4 }, truncate: false }),
+    { status: 400, message: 'Input exceeds the context length' },
+  );
+  assert.deepEqual(await client.ps(), resident);
+  assert.equal((await client.generate(req)).response, 'aaaa');
+  assert.equal(blob.mock.callCount(), 1);
+});
+
+test('a rejected cold embedding and a failed generation leave no resident worker', async (t) => {
+  const { client } = await setup(t);
+  await assert.rejects(client.embed({ model, input: 'hi', dimensions: 5 }), { status: 400 });
+  assert.deepEqual((await client.ps()).models, []);
+  await client.generate({ model, keep_alive: -1 });
+  await assert.rejects(
+    client.generate({ ...req, format: { const: 'too long' }, options: { num_predict: 1 } }),
+    /incomplete/,
+  );
+  assert.deepEqual((await client.ps()).models, []);
+});
+
 test('OpenAI-compatible completions, SSE, embeddings and models', async (t) => {
   const { server, post } = await setup(t);
   const get = async (path) => (await fetch(server.url + path)).json();
