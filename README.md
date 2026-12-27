@@ -15,7 +15,14 @@ npm install ollama-typescript
 npx ollama serve
 ```
 
-In another terminal in the same directory, run a small chat model. The first
+In another terminal in the same directory, check that the server is ready.
+
+```sh
+curl --fail http://127.0.0.1:11434/api/version
+```
+
+The JSON response includes a `version` string. This check runs before any
+model download. To try a short chat, run the following command. The first
 run downloads and verifies the model from the public Ollama registry.
 
 ```sh
