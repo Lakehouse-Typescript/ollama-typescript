@@ -169,9 +169,10 @@ If unset, the store uses `OLLAMA_MODELS`. The default is
 
 ## Handle errors
 
-Import `OllamaError` and `isOllamaError` from
-`ollama-typescript/errors`. Use `isOllamaError(error, 404)` to narrow a caught value and its
-`status` in TypeScript. The guard checks the error class and the exact status.
+Import `OllamaError` and `isOllamaError` from `ollama-typescript` or
+`ollama-typescript/errors`. Use `isOllamaError(error, 404)` to narrow a caught
+value and its `status` in TypeScript. The guard checks the error class and the
+exact status.
 
 ## Development
 

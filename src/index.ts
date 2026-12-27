@@ -13,3 +13,4 @@ export {
   type LanguageModel,
 } from './engine/index.js';
 export { parseModelfile } from './modelfile.js';
+export { isOllamaError } from './error-catalog.js';
