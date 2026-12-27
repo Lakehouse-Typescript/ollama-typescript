@@ -36,6 +36,37 @@ test('rejected embeddings neither extend nor cancel an existing idle deadline', 
   assert.deepEqual(runtime.list(), []);
 });
 
+test('an incomplete structured reply honors the idle deadline even on a cold start', async (t) => {
+  const { runtime, model } = await inference(t);
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+  const job = {
+    raw: true,
+    prompt: 'x',
+    system: '',
+    format: { const: 'hi' },
+    options: { num_predict: 1 },
+  };
+  await assert.rejects(runtime.run(model, job, 1000, new AbortController().signal, () => {}), {
+    status: 400,
+    message: /incomplete/,
+  });
+  t.mock.timers.tick(999);
+  assert.equal(runtime.list().length, 1);
+  t.mock.timers.tick(1);
+  assert.deepEqual(runtime.list(), []);
+});
+
+test('other generation errors still unload the failed worker', async (t) => {
+  const { runtime, model, run } = await inference(t);
+  await run();
+  const job = { raw: true, prompt: 'x', system: '', options: { num_ctx: 1 } };
+  await assert.rejects(runtime.run(model, job, Infinity, new AbortController().signal, () => {}), {
+    status: 400,
+    message: /Invalid option num_ctx/,
+  });
+  assert.deepEqual(runtime.list(), []);
+});
+
 test('queued cancellations immediately free all 31 waiting slots', async (t) => {
   const { run } = await inference(t);
   const first = run();

@@ -1,5 +1,5 @@
 import { type LanguageModel } from './model.js';
-import { JsonConstraint } from './grammar.js';
+import { IncompleteJsonError, JsonConstraint } from './grammar.js';
 import type { Message, Options, GenerationControls, Logprob } from '../types.js';
 export { loadModel, type LanguageModel } from './model.js';
 export { inspectGGUF, type Header, type Metadata, type Tensor } from './gguf.js';
@@ -402,7 +402,7 @@ export function* generateParts(
     }
   }
   if (constraint && !constraint.complete)
-    throw Error('JSON output incomplete. Increase num_predict or num_ctx.');
+    throw new IncompleteJsonError('JSON output incomplete. Increase num_predict or num_ctx.');
   // Bytes buffered after a stop belong to the discarded suffix. Otherwise
   // the decoder's final character can itself complete a stop sequence.
   if (!stopped) {

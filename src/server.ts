@@ -2,6 +2,7 @@ import { availableParallelism } from 'node:os';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
+import pkg from '../package.json' with { type: 'json' };
 import { validateThreads } from './engine/parallel.js';
 import { HttpError, ModelStore, modelName, type StoredModel } from './store.js';
 import { Runtime, keepAlive } from './runtime.js';
@@ -86,7 +87,7 @@ function openCalls(calls: ToolCall[], stream: boolean) {
     function: { name: fn.name, arguments: JSON.stringify(fn.arguments) },
   }));
 }
-function openScores(chat: boolean, rows: Logprob[], offset: number) {
+function openScores(chat: boolean, rows: Logprob[], textOffset: (row: Logprob) => number) {
   if (chat)
     return { logprobs: { content: rows.map((r) => ({ ...r, top_logprobs: r.top_logprobs ?? [] })) } };
   return {
@@ -96,11 +97,7 @@ function openScores(chat: boolean, rows: Logprob[], offset: number) {
       top_logprobs: rows.map((r) =>
         Object.fromEntries((r.top_logprobs ?? []).map((t) => [t.token, t.logprob])),
       ),
-      text_offset: rows.map((r) => {
-        const at = offset;
-        offset += Array.from(r.token).length;
-        return at;
-      }),
+      text_offset: rows.map(textOffset),
     },
   };
 }
@@ -219,6 +216,15 @@ async function inference(
   let text = '',
     first = true,
     offset = 0;
+  // A character may span tokens and SSE events. Count it only when its
+  // last byte arrives, so every fragment points at the same code point.
+  let decoder: TextDecoder | undefined;
+  function textOffset(row: Logprob) {
+    const at = offset;
+    decoder ??= new TextDecoder();
+    offset += Array.from(decoder.decode(Uint8Array.from(row.bytes), { stream: true })).length;
+    return at;
+  }
   let calls: ToolCall[] | undefined;
   const scores: Logprob[] = [];
   const result = await runtime.run(model, job, keepAlive(body.keep_alive), signal, (chunk) => {
@@ -235,9 +241,8 @@ async function inference(
             },
           }
         : { text: chunk.text };
-      const prob = chunk.logprobs ? openScores(chat, chunk.logprobs, offset) : {};
+      const prob = chunk.logprobs ? openScores(chat, chunk.logprobs, textOffset) : {};
       send({ ...completion, choices: [{ index: 0, ...part, ...prob, finish_reason: null }] });
-      offset += Array.from(chunk.text).length;
       first = false;
     } else send({ ...base(), ...output(chunk.text, chunk.calls, chunk.logprobs), done: false });
   });
@@ -284,7 +289,7 @@ async function inference(
         {
           index: 0,
           ...part,
-          ...(!stream && job.logprobs ? openScores(chat, scores, 0) : {}),
+          ...(!stream && job.logprobs ? openScores(chat, scores, textOffset) : {}),
           finish_reason,
         },
       ],
@@ -339,7 +344,7 @@ export async function startServer(config: ServerOptions = {}) {
       return;
     }
     if (method === 'GET') {
-      if (path === '/api/version') return json(res, { version: '0.1.0' });
+      if (path === '/api/version') return json(res, { version: pkg.version });
       if (path === '/api/tags') return json(res, { models: await store.list() });
       if (path === '/api/ps') return json(res, { models: runtime.list() });
       if (path === '/v1/models')

@@ -30,6 +30,7 @@ interface Reply {
   chunk?: Chunk;
   result?: Result;
   invalidInput?: string;
+  incomplete?: string;
   error?: string;
 }
 export class Runtime {
@@ -149,7 +150,7 @@ export class Runtime {
           }
         });
       }
-      const result = await new Promise<Result>((resolve, reject) => {
+      const result = await new Promise<Result | { incomplete: string }>((resolve, reject) => {
         let load_duration = 0;
         const cleanup = () => {
           signal.removeEventListener('abort', abort);
@@ -188,6 +189,9 @@ export class Runtime {
               unloadOnError = false;
             }
             fail(Error(m.invalidInput));
+          } else if (m.incomplete) {
+            cleanup();
+            resolve({ incomplete: m.incomplete });
           } else if (m.error) fail(Error(m.error));
           else if (m.chunk !== undefined) onChunk(m.chunk);
           else if (m.result) {
@@ -205,6 +209,12 @@ export class Runtime {
       else if (this.active && Number.isFinite(ms)) {
         this.active.expires_at = new Date(Date.now() + ms).toISOString();
         this.expire();
+      }
+      // The decoder reached its budget normally. Apply keep_alive before
+      // reporting the incomplete document so a retry can reuse the cache.
+      if ('incomplete' in result) {
+        unloadOnError = false;
+        throw new HttpError(400, result.incomplete);
       }
       return result;
     } catch (e) {

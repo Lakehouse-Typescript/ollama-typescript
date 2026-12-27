@@ -8,6 +8,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { writeFile, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
+import pkg from '../package.json' with { type: 'json' };
 import { Ollama, OllamaError, ModelStore } from '../dist/index.js';
 import { fixture, setup } from './fixture.mjs';
 
@@ -18,7 +19,7 @@ const digest = (b) => 'sha256:' + createHash('sha256').update(b).digest('hex');
 
 test('model lifecycle through the typed client', async (t) => {
   const { client } = await setup(t);
-  assert.equal((await client.version()).version, '0.1.0');
+  assert.equal((await client.version()).version, pkg.version);
   const { models } = await client.list();
   assert.equal(models[0].name, 'tiny:latest');
   const info = await client.show({ model });
@@ -108,15 +109,24 @@ test('rejected embeddings preserve the resident model, context and expiry', asyn
   assert.equal(blob.mock.callCount(), 1);
 });
 
-test('a rejected cold embedding and a failed generation leave no resident worker', async (t) => {
+test('a rejected cold embedding leaves no resident worker', async (t) => {
   const { client } = await setup(t);
   await assert.rejects(client.embed({ model, input: 'hi', dimensions: 5 }), { status: 400 });
   assert.deepEqual((await client.ps()).models, []);
+});
+test('incomplete JSON keeps the worker available for a retry unless explicitly unloaded', async (t) => {
+  const { client, store } = await setup(t);
+  const blob = t.mock.method(store, 'blob');
   await client.generate({ model, keep_alive: -1 });
-  await assert.rejects(
-    client.generate({ ...req, format: { const: 'too long' }, options: { num_predict: 1 } }),
-    /incomplete/,
-  );
+  const short = { ...req, format: { const: 'Paris' }, options: { num_predict: 1 }, keep_alive: -1 };
+  await assert.rejects(client.generate(short), { status: 400, message: /incomplete/ });
+  assert.equal((await client.ps()).models[0]?.expires_at, '9999-12-31T23:59:59Z');
+  const stream = await client.generate({ ...short, stream: true });
+  await assert.rejects(Array.fromAsync(stream), /incomplete/);
+  const retry = await client.generate({ ...short, options: { num_predict: 12 } });
+  assert.equal(JSON.parse(retry.response), 'Paris');
+  assert.equal(blob.mock.callCount(), 1);
+  await assert.rejects(client.generate({ ...short, keep_alive: 0 }), /incomplete/);
   assert.deepEqual((await client.ps()).models, []);
 });
 
@@ -265,6 +275,7 @@ test('CLI imports a local GGUF, runs, copies and deletes it', async (t) => {
   const { dir, server } = await setup(t);
   const cli = async (...args) =>
     (await promisify(execFile)(process.execPath, ['dist/cli.js', '--host', server.url, ...args])).stdout;
+  assert.equal((await cli('--version')).trim(), pkg.version);
   const path = join(dir, 'Modelfile');
   await writeFile(
     path,

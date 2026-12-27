@@ -1,5 +1,6 @@
 import { parentPort, workerData } from 'node:worker_threads';
 import { loadModel, generateParts, chatPrompt } from './engine/index.js';
+import { IncompleteJsonError } from './engine/grammar.js';
 import { normalize } from './engine/math.js';
 import { toolMessages, parseToolOutput, type ToolPlan } from './tools.js';
 import type { Message, Options, GenerationControls } from './types.js';
@@ -73,6 +74,7 @@ port.on('message', (job: Job) => {
       else port.postMessage({ chunk: value });
     }
   } catch (e) {
-    port.postMessage({ error: (e as Error).message });
+    if (e instanceof IncompleteJsonError) port.postMessage({ incomplete: e.message });
+    else port.postMessage({ error: (e as Error).message });
   }
 });

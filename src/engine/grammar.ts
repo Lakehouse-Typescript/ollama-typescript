@@ -435,6 +435,8 @@ function consume(s: State, bytes: Uint8Array): State | undefined {
   }
   return s;
 }
+export class IncompleteJsonError extends Error {}
+
 export class JsonConstraint {
   private state: State;
   private first: (State | false | undefined)[] = [];

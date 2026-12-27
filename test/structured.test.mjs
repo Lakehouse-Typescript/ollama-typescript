@@ -348,6 +348,26 @@ test('OpenAI-compatible JSON schema, text offsets and streamed chat scores', asy
   assert.equal(data.pop(), 'data: [DONE]');
   assert.equal(JSON.parse(data[0].slice(6)).choices[0].logprobs.content[0].token, 'a');
 });
+test('completion offsets agree across buffered and streamed tokens splitting UTF-8', async (t) => {
+  const { post } = await setup(t);
+  const value = 'àộ🌊x';
+  const body = {
+    model,
+    prompt: 'hi',
+    logprobs: 0,
+    response_format: { type: 'json_schema', json_schema: { schema: { const: value } } },
+  };
+  // One token per byte in the fixture. Include both JSON quotes.
+  const expected = [0, 1, 1, 2, 2, 2, 3, 3, 3, 3, 4, 5];
+  const result = await (await post('/v1/completions', body)).json();
+  assert.equal(result.choices[0].text, JSON.stringify(value));
+  assert.deepEqual(result.choices[0].logprobs.text_offset, expected);
+  const response = await post('/v1/completions', { ...body, stream: true });
+  const frames = (await response.text()).trim().split('\n\n');
+  assert.equal(frames.pop(), 'data: [DONE]');
+  const parts = frames.map((frame) => JSON.parse(frame.slice(6)).choices[0]);
+  assert.deepEqual(parts.flatMap((part) => part.logprobs?.text_offset ?? []), expected);
+});
 test('CLI accepts a schema file and writes one JSON document', async (t) => {
   const { server, dir } = await setup(t);
   const path = join(dir, 'schema.json');

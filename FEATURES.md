@@ -68,8 +68,10 @@ eligible tokens. Requests with `logprobs` use the full vocabulary to preserve
 the model's original probabilities. It can cross field boundaries and split UTF-8 characters
 between tokens. A complete document ends generation. With a format set,
 the grammar controls stopping in place of text stop strings. If the output
-budget runs out mid-document, the API returns an error. For streaming,
-wait for the final success record before parsing the assembled text.
+budget runs out mid-document, the API returns an error and honors the request's
+`keep_alive`. Retry with a larger `num_predict` or `num_ctx` to reuse the
+resident model. Set `keep_alive: 0` to release it even on an incomplete reply.
+For streaming, wait for the final success record before parsing the assembled text.
 
 | Schema feature | Supported form |
 | --- | --- |
@@ -123,7 +125,9 @@ the byte arrays to reconstruct characters split across tokens.
 
 OpenAI-compatible chat returns `choices[].logprobs.content`. Text completions
 accept an integer `logprobs` count and return token, log probability,
-alternative, and text offset arrays.
+alternative, and text offset arrays. The offsets count Unicode code points
+from the start of the completion. Tokens that split one UTF-8 character
+share its starting offset in both streamed and buffered responses.
 
 ## Generation controls
 

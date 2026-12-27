@@ -5,6 +5,7 @@ import { readFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { parseArgs } from 'node:util';
+import pkg from '../package.json' with { type: 'json' };
 import { Ollama, OllamaError, type Message, type Options, type OutputFormat } from './client.js';
 import { parseModelfile } from './modelfile.js';
 import { startServer } from './server.js';
@@ -57,7 +58,7 @@ async function main() {
     },
   });
   if (v.version) {
-    console.log('0.1.0');
+    console.log(pkg.version);
     return;
   }
   if (v.help || !cmd || cmd === 'help') {
