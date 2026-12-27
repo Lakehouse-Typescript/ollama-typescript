@@ -208,3 +208,14 @@ setting using 151,936 synthetic scores. No model download is needed.
 
 See [FEATURES.md](FEATURES.md) for supported endpoints, model layouts, and
 runtime limits.
+
+### Compare parallel projections
+
+Use a row count that leaves a partial worker tile. The parallel fixtures
+check output order, bias, floating-point reduction order and the values
+retained by earlier results.
+
+```sh
+npm run build
+node --test test/parallel.test.mjs
+```
