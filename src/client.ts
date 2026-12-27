@@ -118,9 +118,14 @@ export class Ollama {
     this.request = config.fetch ?? globalThis.fetch.bind(globalThis);
   }
   private async send(path: string, method: string, body?: BodyInit, signal?: AbortSignal) {
+    signal?.throwIfAborted();
     const headers = new Headers(this.headers);
     if (typeof body === 'string') headers.set('content-type', 'application/json');
     const response = await this.request(this.host + '/api/' + path, { method, body, headers, signal });
+    if (signal?.aborted) {
+      void response.body?.cancel(signal.reason).catch(() => {});
+      signal.throwIfAborted();
+    }
     if (!response.ok) {
       const message = await response.text();
       let details;
@@ -131,13 +136,17 @@ export class Ollama {
     }
     return response;
   }
+  private async acknowledge(path: string, method: string, body?: BodyInit, signal?: AbortSignal) {
+    const response = await this.send(path, method, body, signal);
+    void response.body?.cancel().catch(() => {});
+  }
   private async json<T>(
     path: string,
     req?: { signal?: AbortSignal } & object,
     method = req ? 'POST' : 'GET',
   ): Promise<T> {
     const { signal, ...body } = req ?? {};
-    const response = await this.send(path, method, req ? JSON.stringify(body) : undefined, signal);
+    const response = await this.send(path, method, req && method !== 'GET' ? JSON.stringify(body) : undefined, signal);
     return (await response.json()) as T;
   }
   private async stream<T>(
@@ -149,14 +158,14 @@ export class Ollama {
     const res = await this.send(path, 'POST', JSON.stringify({ ...body, stream }), signal);
     return stream ? records<T>(res, progress, signal) : ((await res.json()) as T);
   }
-  version() {
-    return this.json<{ version: string }>('version');
+  version(options: { signal?: AbortSignal } = {}) {
+    return this.json<{ version: string }>('version', options, 'GET');
   }
-  list() {
-    return this.json<{ models: ModelInfo[] }>('tags');
+  list(options: { signal?: AbortSignal } = {}) {
+    return this.json<{ models: ModelInfo[] }>('tags', options, 'GET');
   }
-  ps() {
-    return this.json<{ models: RunningModel[] }>('ps');
+  ps(options: { signal?: AbortSignal } = {}) {
+    return this.json<{ models: RunningModel[] }>('ps', options, 'GET');
   }
   show(req: ModelRequest & { verbose?: boolean }) {
     return this.json<ShowResponse>('show', req);
@@ -169,14 +178,14 @@ export class Ollama {
   }
   async copy(req: { source: string; destination: string; signal?: AbortSignal }) {
     const { signal, ...body } = req;
-    await this.send('copy', 'POST', JSON.stringify(body), signal);
+    await this.acknowledge('copy', 'POST', JSON.stringify(body), signal);
   }
   async delete(req: ModelRequest) {
-    await this.send('delete', 'DELETE', JSON.stringify({ model: req.model }), req.signal);
+    await this.acknowledge('delete', 'DELETE', JSON.stringify({ model: req.model }), req.signal);
   }
   async hasBlob(digest: string, signal?: AbortSignal) {
     try {
-      await this.send(
+      await this.acknowledge(
         'blobs/' + encodeURIComponent(digest).replace('%3A', ':'),
         'HEAD',
         undefined,
@@ -189,7 +198,7 @@ export class Ollama {
     }
   }
   async createBlob(digest: string, data: Blob, signal?: AbortSignal) {
-    await this.send('blobs/' + encodeURIComponent(digest).replace('%3A', ':'), 'POST', data, signal);
+    await this.acknowledge('blobs/' + encodeURIComponent(digest).replace('%3A', ':'), 'POST', data, signal);
   }
   generate(req: Streaming<GenerateRequest>): Promise<AsyncGenerator<GenerateResponse>>;
   generate(req: Single<GenerateRequest>): Promise<GenerateResponse>;

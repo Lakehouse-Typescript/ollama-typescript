@@ -1,8 +1,8 @@
 # Ollama TypeScript — Local GGUF inference and embeddings
 
-Run GGUF language models and generate embeddings on a CPU with a TypeScript inference engine for Node.js. Use the local HTTP server, CLI, or streaming client on Node.js 22.15+. Node.js supplies the runtime dependencies.
+Run GGUF language models and generate embeddings on a CPU with a TypeScript inference engine for Node.js. Use the local HTTP server, CLI, or streaming client on Node.js 22.15+. The engine uses Node.js built-ins.
 
-[Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/ollama-typescript/blob/main/FEATURES.md) · [Client](#stream-a-reply) · [Structured output](#generate-structured-json) · [Tools](#request-a-function-call) · [Local models](#create-a-model) · [Compatibility](FEATURES.md) · [Apache 2.0](LICENSE)
+[Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/ollama-typescript/blob/main/FEATURES.md) · [Client](#stream-a-reply) · [Structured output](#generate-structured-json) · [Tools](#request-a-function-call) · [Local models](#create-a-model) · [Embeddings](#compute-embeddings) · [Apache 2.0](LICENSE)
 
 ## Quick start
 
@@ -50,6 +50,10 @@ more CPU time for other applications.
 
 ## Stream a reply
 
+Use the `/client` import to connect to an existing server. The [chat example](examples/chat.mjs)
+shows the request loop, and the [structured example](examples/structured.mjs)
+uses a schema for a machine-readable answer.
+
 Run `node node_modules/ollama-typescript/examples/chat.mjs` after the quick start. To use the client in an application, import it from `ollama-typescript/client`.
 
 ```ts
@@ -82,6 +86,14 @@ reason, pass an `AbortSignal` as `signal` and abort it.
 
 The client also connects to an existing Ollama server. The client-only
 import uses the standard Fetch and Streams APIs.
+
+### Connect another application
+
+Use `http://127.0.0.1:11434` as the server root for Ollama clients such as
+`ChatOllama`. For an OpenAI-compatible Chat Completions client, set the API
+root to `http://127.0.0.1:11434/v1`. Both clients can use the same
+`smollm2:135m` model from the quick start. Check the installed model names
+with `curl --fail http://127.0.0.1:11434/api/tags`.
 
 ## Generate structured JSON
 
@@ -205,7 +217,7 @@ one character and a long word with varied letters.
 
 After building, run `node scripts/benchmark-sampling.mjs` to measure token
 selection alone. It reports the median of 21 warm draws at each `top_k`
-setting using 151,936 synthetic scores. No model download is needed.
+setting using 151,936 synthetic scores. This benchmark runs offline.
 
 See [FEATURES.md](FEATURES.md) for supported endpoints, model layouts, and
 runtime limits.

@@ -86,3 +86,38 @@ test('a stalled transport cleanup cannot delay cancellation or mask a stream err
     assert.equal(body.locked, false);
   }
 });
+
+test('discovery calls accept cancellation and send bodyless GET requests', async () => {
+  const controller = new AbortController();
+  let calls = 0;
+  const client = new Ollama({
+    fetch: async (_, init) => {
+      assert.equal(init.method, 'GET');
+      assert.equal(init.body, undefined);
+      assert.equal(init.signal, controller.signal);
+      calls++;
+      return Response.json({});
+    },
+  });
+  for (const method of ['list', 'version', 'ps']) await client[method]({ signal: controller.signal });
+  controller.abort(new Error('stop discovery'));
+  await assert.rejects(client.list({ signal: controller.signal }), /stop discovery/);
+  assert.equal(calls, 3);
+});
+
+test('acknowledgements release response bodies without waiting for cleanup', { timeout: 5000 }, async () => {
+  let canceled = 0;
+  const client = new Ollama({
+    fetch: async () => new Response(new ReadableStream({
+      cancel() {
+        canceled++;
+        return new Promise(() => {});
+      },
+    })),
+  });
+  await client.copy({ source: 'a', destination: 'b' });
+  await client.delete({ model: 'b' });
+  await client.createBlob('sha256:test', new Blob([]));
+  assert.equal(await client.hasBlob('sha256:test'), true);
+  assert.equal(canceled, 4);
+});
