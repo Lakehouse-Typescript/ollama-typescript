@@ -167,6 +167,12 @@ interface. Set `OLLAMA_TS_MODELS` to choose a store directory.
 If unset, the store uses `OLLAMA_MODELS`. The default is
 `~/.ollama-typescript/models`. The server supports asynchronous disposal.
 
+## Handle errors
+
+Import `OllamaError` and `isOllamaError` from
+`ollama-typescript/errors`. Use `isOllamaError(error, 404)` to narrow a caught value and its
+`status` in TypeScript. The guard checks the error class and the exact status.
+
 ## Development
 
 | Command | Purpose |
