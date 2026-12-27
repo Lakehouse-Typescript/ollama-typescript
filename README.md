@@ -63,8 +63,16 @@ const stream = await client.chat({
   stream: true,
 });
 
-for await (const part of stream) process.stdout.write(part.message.content);
+for await (const part of stream) {
+  process.stdout.write(part.message.content);
+  if (part.done) console.log('\nGenerated tokens:', part.eval_count);
+}
 ```
+
+`num_predict` sets the maximum number of generated tokens. The final
+response reports `eval_count`, which can be smaller when the model finishes
+early. Use this count to compare runs, since a streamed chunk can contain
+more than one character.
 
 The client returns one response by default. Set `stream: true` for an async
 iterator. Break out of the loop or call `await stream.return()` to stop early.
