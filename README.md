@@ -84,6 +84,11 @@ This releases the response even before the first read and ends a waiting
 `next()` with `done: true`. To reject a waiting read with a cancellation
 reason, pass an `AbortSignal` as `signal` and abort it.
 
+The discovery calls `version({ signal })`, `list({ signal })` and
+`ps({ signal })` also accept cancellation. For example, use
+`await client.list({ signal: AbortSignal.timeout(5000) })` to give the
+server five seconds to list installed models.
+
 The client also connects to an existing Ollama server. The client-only
 import uses the standard Fetch and Streams APIs.
 
