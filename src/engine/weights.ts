@@ -104,3 +104,35 @@ export function decode(data: Buffer, type: number, destination: Float32Array | b
   }
   return out;
 }
+
+// Plain records survive structured cloning when the projection pool starts.
+// Quantized data stays in GGML block order, shared by all worker threads.
+export interface Quantized {
+  type: number;
+  data: Uint8Array;
+  length: number;
+}
+export type MatrixPart = Float32Array | Quantized;
+export type Matrix = Float32Array | { length: number; parts: MatrixPart[] };
+
+export function unpack(part: Quantized, offset: number, out: Float32Array) {
+  const [block, stride] = layouts.get(part.type)!;
+  const start = part.data.byteOffset + (offset / block) * stride;
+  const bytes = Buffer.from(part.data.buffer, start, (out.length / block) * stride);
+  return decode(bytes, part.type, out);
+}
+
+export function rowOf(matrix: Matrix, index: number, width: number): Float32Array {
+  const start = index * width;
+  if (matrix instanceof Float32Array) return matrix.slice(start, start + width);
+  let offset = start;
+  for (const part of matrix.parts) {
+    if (offset < part.length) {
+      return part instanceof Float32Array
+        ? part.slice(offset, offset + width)
+        : unpack(part, offset, new Float32Array(width));
+    }
+    offset -= part.length;
+  }
+  throw Error('Invalid matrix row');
+}

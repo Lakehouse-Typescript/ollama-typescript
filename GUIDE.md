@@ -8,15 +8,19 @@ Run `npx ollama run smollm2:135m` to start an interactive chat. Use
 `/clear` for a fresh conversation and `/bye` to exit. Pipe text into `run` for
 a single reply. Use `--raw` to supply the complete prompt.
 
-| Model | Download | Decoded weights | Use |
+| Model | Download | Resident weights | Use |
 | --- | ---: | ---: | --- |
 | `smollm2:135m` | 271 MB | 538 MB | Short chats and completions |
-| `qwen2.5:0.5b` | 398 MB | 1.98 GB | Multilingual chat |
+| `qwen2.5:0.5b` | 398 MB | 392 MB | Multilingual chat |
 | `all-minilm` | 46 MB | 90 MB | 384-dimensional text embeddings |
 
 Allow extra memory for the tokenizer, temporary buffers, and attention cache.
-The engine expands weights to float32 at load time. Short prompts and concise
-replies work well on a CPU.
+The default `packed` mode keeps quantized matrices compressed between projections.
+`loadModel(path, undefined, 4).weightBytes` reports storage for the model tensors.
+For faster repeated decoding on machines with more memory, use
+`loadModel(path, undefined, 4, { quantized: 'float32' })` or `ollama serve --float32`.
+In this mode Qwen2.5 0.5B uses about 1.98 GB for its weights. The memory budget applies
+to the selected storage format. Short prompts and concise replies work well on a CPU.
 
 The server uses up to four CPU threads by default. Set a thread count with
 `npx ollama serve --threads 2` or `startServer({ threads: 2 })`.
@@ -169,7 +173,10 @@ and tool requests.
 The benchmark uses the same model store as the model suite. Run it with a
 cached model and a thread count from 1 to 32. An optional third argument
 sets the prompt length in tokens, as in `npm run bench -- all-minilm 4 193`.
-The benchmark reports load time, peak process memory, and medians from
+The optional fourth argument selects `packed` or `float32`. To compare the two storage
+modes, run `npm run bench -- qwen2.5:0.5b 4 5 packed` and
+`npm run bench -- qwen2.5:0.5b 4 5 float32`.
+The benchmark reports weight bytes, load time, peak process memory, and medians from
 five warm runs. Each run measures a fresh prompt followed by an identical
 retry, including up to five decode steps for language models. Compare one
 and four threads on the same machine to choose a setting.

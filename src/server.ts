@@ -18,6 +18,7 @@ export interface ServerOptions {
   store?: ModelStore;
   maxWeightBytes?: number;
   threads?: number;
+  quantized?: 'packed' | 'float32';
 }
 type Body = Record<string, unknown>;
 function bad(message: string): never {
@@ -315,7 +316,9 @@ async function inference(
 export async function startServer(config: ServerOptions = {}) {
   const store = config.store ?? new ModelStore();
   const threads = validateThreads(config.threads ?? Math.min(4, availableParallelism()));
-  const runtime = new Runtime(store, config.maxWeightBytes ?? 4 * 1024 ** 3, threads);
+  if (config.quantized !== undefined && !['packed', 'float32'].includes(config.quantized))
+    throw Error('Expected quantized storage to be packed or float32');
+  const runtime = new Runtime(store, config.maxWeightBytes ?? 4 * 1024 ** 3, threads, config.quantized);
   const controllers = new Set<AbortController>();
   async function route(req: IncomingMessage, res: ServerResponse, signal: AbortSignal) {
     const path = req.url!.split('?')[0],

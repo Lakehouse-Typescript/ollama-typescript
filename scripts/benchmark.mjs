@@ -4,11 +4,12 @@ import { loadModel, ModelStore } from '../dist/index.js';
 const name = process.argv[2] ?? 'smollm2:135m';
 const threads = Number(process.argv[3] ?? Math.min(4, availableParallelism()));
 const length = Number(process.argv[4] ?? 16);
+const quantized = process.argv[5] ?? 'packed';
 if (!Number.isSafeInteger(length) || length < 1) throw Error('Use a positive integer prompt length');
 const store = new ModelStore(process.env.OLLAMA_TS_MODELS ?? '.local/models');
 const path = store.blob((await store.get(name)).blob);
 const start = performance.now();
-const model = loadModel(path, undefined, threads);
+const model = loadModel(path, undefined, threads, { quantized });
 const loadMs = performance.now() - start;
 
 function median(values) {
@@ -43,6 +44,7 @@ try {
     }
   }
   console.log(name, '·', threads, 'requested thread(s) ·', process.version);
+  console.log('Weight storage', quantized, '·', model.weightBytes, 'bytes');
   console.log('Load (ms)', loadMs.toFixed(1));
   console.log(
     'Median',

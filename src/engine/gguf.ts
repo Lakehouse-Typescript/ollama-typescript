@@ -1,6 +1,6 @@
 import { closeSync, fstatSync, openSync, readSync } from 'node:fs';
 import { endianness } from 'node:os';
-import { allocateWeights, decode, layouts } from './weights.js';
+import { allocateWeights, decode, layouts, type Matrix } from './weights.js';
 
 type Scalar = number | boolean | string;
 export type Metadata = Record<string, Scalar | Scalar[]>;
@@ -157,12 +157,23 @@ export function loadWeights(
   maxBytes: number,
   shared = false,
   groups?: (names: IterableIterator<string>) => Iterable<string[]>,
+  keepQuantized = false,
 ) {
   const fd = openSync(path, 'r');
   try {
     const { metadata, tensors, parameters } = header(fd);
-    if (parameters * 4 > maxBytes) throw Error('Model exceeds the decoded weight memory limit');
-    const weights = new Map<string, Float32Array>();
+    const compressed = new Set<string>();
+    let weightBytes = parameters * 4;
+    if (keepQuantized) {
+      for (const t of tensors.values()) {
+        const [block] = layouts.get(t.type)!;
+        if (block === 1 || t.shape.length !== 2) continue;
+        compressed.add(t.name);
+        weightBytes -= t.shape[0] * t.shape[1] * 4 - t.bytes;
+      }
+    }
+    if (weightBytes > maxBytes) throw Error('Model exceeds the weight memory limit');
+    const weights = new Map<string, Matrix>();
     // Decode each group straight into one backing store, in logical row
     // order even when the source tensors use different quantization formats.
     const packed = new Map<string, Float32Array>();
@@ -172,6 +183,8 @@ export function loadWeights(
         if (!tensor) throw Error('Missing or incompatible tensor ' + name);
         return tensor.shape.reduce((a, b) => a * b, 1);
       });
+      // Mixed groups retain the original block format of each matrix.
+      if (names.some((name) => compressed.has(name))) continue;
       const buffer = allocateWeights(
         lengths.reduce((a, b) => a + b, 0),
         shared,
@@ -188,7 +201,15 @@ export function loadWeights(
     const scratch = Buffer.allocUnsafe(Math.min(1024 ** 2, parameters * 4));
     for (const t of tensors.values()) {
       const [block, stride] = layouts.get(t.type)!;
-      const output = weights.get(t.name) ?? allocateWeights((t.bytes / stride) * block, shared);
+      const length = (t.bytes / stride) * block;
+      if (compressed.has(t.name)) {
+        const data = shared ? new Uint8Array(new SharedArrayBuffer(t.bytes)) : new Uint8Array(t.bytes);
+        readInto(fd, t.offset, Buffer.from(data.buffer));
+        weights.set(t.name, { length, parts: [{ type: t.type, data, length }] });
+        continue;
+      }
+      const output = weights.get(t.name) ?? allocateWeights(length, shared);
+      if (!(output instanceof Float32Array)) throw Error('Invalid weight storage');
       if (t.type === 0 && endianness() === 'LE') {
         readInto(fd, t.offset, Buffer.from(output.buffer, output.byteOffset, output.byteLength));
       } else {
@@ -202,14 +223,19 @@ export function loadWeights(
       }
       weights.set(t.name, output);
     }
-    function get(name: string, cols: number, rows = 1) {
+    function matrix(name: string, cols: number, rows = 1) {
       const t = tensors.get(name);
       if (!t || t.shape[0] !== cols || (t.shape[1] ?? 1) !== rows || t.shape.length > 2) {
         throw Error('Missing or incompatible tensor ' + name);
       }
       return weights.get(name)!;
     }
-    return { metadata, weights, packed, get, has: (name: string) => weights.has(name) };
+    function get(name: string, cols: number, rows = 1) {
+      const value = matrix(name, cols, rows);
+      if (!(value instanceof Float32Array)) throw Error('Expected dense tensor ' + name);
+      return value;
+    }
+    return { metadata, weights, weightBytes, packed, get, matrix, has: (name: string) => weights.has(name) };
   } finally {
     closeSync(fd);
   }

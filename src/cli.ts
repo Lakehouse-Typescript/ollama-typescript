@@ -17,7 +17,7 @@ const cliName = invokedName === "ollama-ts" || invokedName === "ollama-typescrip
 
 const help = `Usage: ${cliName} <command> [options]
 
-  serve [--threads N]         Start the local server
+  serve [--threads N] [--float32]  Start the local server
   pull MODEL                  Download and verify a model
   create MODEL -f Modelfile   Build from a local GGUF or a model
   run MODEL [PROMPT]          Chat, read stdin, or start an interactive session
@@ -47,6 +47,7 @@ async function main() {
       help: { type: 'boolean', short: 'h' },
       host: { type: 'string' },
       threads: { type: 'string' },
+      float32: { type: 'boolean' },
       file: { type: 'string', short: 'f' },
       raw: { type: 'boolean' },
       format: { type: 'string' },
@@ -73,6 +74,7 @@ async function main() {
     const server = await startServer({
       host: url.hostname.replace(/^\[|\]$/g, ''),
       port: Number(url.port || 80),
+      quantized: v.float32 ? 'float32' : 'packed',
       threads: v.threads === undefined ? undefined : Number(v.threads),
     });
     console.log('Listening on ' + server.url);

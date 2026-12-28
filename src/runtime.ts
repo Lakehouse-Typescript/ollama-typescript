@@ -46,6 +46,7 @@ export class Runtime {
     private store: ModelStore,
     private maxBytes: number,
     private threads: number,
+    private quantized: 'packed' | 'float32' = 'packed',
   ) {}
   list() {
     return this.active ? [this.active] : [];
@@ -138,7 +139,7 @@ export class Runtime {
       const previous = this.active;
       const cached = !!this.worker;
       const worker = (this.worker ??= new Worker(new URL('./worker.js', import.meta.url), {
-        workerData: { path: this.store.blob(model.blob), maxBytes: this.maxBytes, threads: this.threads },
+        workerData: { path: this.store.blob(model.blob), maxBytes: this.maxBytes, threads: this.threads, quantized: this.quantized },
         execArgv: [],
       }));
       if (!cached) {

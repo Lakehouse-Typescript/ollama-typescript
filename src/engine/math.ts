@@ -1,3 +1,4 @@
+import { unpack, type Matrix } from './weights.js';
 export type Vector = Float32Array;
 export function linear(w: Vector, x: Vector, b?: Vector): Vector {
   const n = x.length,
@@ -6,9 +7,9 @@ export function linear(w: Vector, x: Vector, b?: Vector): Vector {
   return y;
 }
 // Use the same dot products as a full projection for a narrow grammar.
-export function selectedLogits(w: Vector, x: Vector, ids: readonly number[]) {
+export function selectedLogits(w: Matrix, x: Vector, ids: readonly number[]) {
   const out = new Float32Array(w.length / x.length).fill(-Infinity);
-  for (const id of ids) linearRows(w, x, undefined, out, id, id + 1);
+  for (const id of ids) projectRows(w, [x], undefined, [out], id, id + 1);
   return out;
 }
 
@@ -194,15 +195,19 @@ export function attention(q: Vector, keys: Vector[], values: Vector[], headSize:
 }
 
 // Project four prompt tokens per weight read. Decode stays on the single-vector path.
-export function projectBatch(w: Vector, inputs: Vector[], bias?: Vector, singles?: Uint8Array) {
+export function projectBatch(w: Matrix, inputs: Vector[], bias?: Vector, singles?: Uint8Array) {
   const rows = w.length / inputs[0].length;
   const outputs = inputs.map(() => new Float32Array(rows));
   projectRows(w, inputs, bias, outputs, 0, rows, singles);
   return outputs;
 }
 
+// Each thread reuses one decode tile. The matrix remains compressed between
+// projections, including the vocabulary table used for sparse scoring.
+const tile = new Float32Array(64 * 1024);
+
 export function projectRows(
-  w: Vector,
+  w: Matrix,
   inputs: Vector[] | Float64Array[],
   bias: Vector | undefined,
   outputs: Vector[],
@@ -211,6 +216,27 @@ export function projectRows(
   singles?: Uint8Array,
 ) {
   const n = inputs[0].length;
+  if (!(w instanceof Float32Array)) {
+    const scratch = n > tile.length ? new Float32Array(n) : tile;
+    const capacity = Math.floor(scratch.length / n);
+    let base = 0;
+    for (const part of w.parts) {
+      const end = base + part.length / n;
+      const limit = Math.min(last, end);
+      for (let i = Math.max(first, base); i < limit; i += capacity) {
+        const count = Math.min(capacity, limit - i);
+        const offset = (i - base) * n;
+        const dense = part instanceof Float32Array
+          ? part.subarray(offset, offset + count * n)
+          : unpack(part, offset, scratch.subarray(0, count * n));
+        projectRows(dense, inputs, bias?.subarray(i, i + count),
+          outputs.map((v) => v.subarray(i, i + count)), 0, count, singles);
+      }
+      base = end;
+      if (base >= last) break;
+    }
+    return;
+  }
   let pending = -1;
   for (let t = 0; t < inputs.length;) {
     // Pair tail tokens even across sequences. Their outputs are independent

@@ -1,3 +1,4 @@
+import type { Matrix } from './weights.js';
 import { Worker } from 'node:worker_threads';
 import { projectBatch, projectRows, type Vector } from './math.js';
 
@@ -28,7 +29,7 @@ const enum Field {
 }
 interface SharedJob {
   control: Int32Array;
-  weights: Vector[];
+  weights: Matrix[];
   input: Float64Array;
   output: Vector;
   singles: Uint8Array;
@@ -67,7 +68,7 @@ function compute(job: SharedJob) {
     projectRows(
       w,
       xs,
-      weights[control[Field.Bias]],
+      weights[control[Field.Bias]] as Vector | undefined,
       ys,
       tile * size,
       Math.min(rows, (tile + 1) * size),
@@ -90,7 +91,7 @@ export function listen(job: SharedJob) {
   }
 }
 
-export function createProjector(weights: Vector[], threads: number) {
+export function createProjector(weights: Matrix[], threads: number) {
   const workers: Worker[] = [];
   function close() {
     for (const worker of workers.splice(0)) void worker.terminate();
@@ -122,7 +123,7 @@ export function createProjector(weights: Vector[], threads: number) {
   } catch {
     close();
   }
-  function project(w: Vector, xs: Vector[], bias?: Vector, tails?: Uint8Array): Vector[] {
+  function project(w: Matrix, xs: Vector[], bias?: Vector, tails?: Uint8Array): Vector[] {
     const cols = xs[0].length,
       rows = w.length / cols,
       count = xs.length;

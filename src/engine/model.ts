@@ -1,5 +1,5 @@
 import { loadWeights } from './gguf.js';
-import { allocateWeights } from './weights.js';
+import { allocateWeights, rowOf, type Matrix, type MatrixPart } from './weights.js';
 import { attention, norm, normalize, residual, selectedLogits, type Vector } from './math.js';
 import { createProjector, encoderBatchSize, stagingElements, validateThreads } from './parallel.js';
 import { Tokenizer } from './tokenizer.js';
@@ -49,11 +49,15 @@ function* projectionGroups(names: IterableIterator<string>) {
   }
 }
 
-export function loadModel(path: string, maxBytes = 4 * 1024 ** 3, threads = 1) {
+export function loadModel(path: string, maxBytes = 4 * 1024 ** 3, threads = 1, options: { quantized?: 'packed' | 'float32' } = {}) {
   if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0)
-    throw Error('Invalid decoded weight memory limit');
+    throw Error('Invalid weight memory limit');
   validateThreads(threads);
-  const { metadata: m, get, has, packed } = loadWeights(path, maxBytes, threads > 1, projectionGroups);
+  if (options.quantized !== undefined && !['packed', 'float32'].includes(options.quantized))
+    throw Error('Expected quantized storage to be packed or float32');
+  const { metadata: m, get, matrix, has, packed, weightBytes } = loadWeights(
+    path, maxBytes, threads > 1, projectionGroups, options.quantized !== 'float32',
+  );
   const arch = String(m['general.architecture']);
   if (!['llama', 'qwen2', 'qwen3', 'bert'].includes(arch))
     throw Error('Unsupported model architecture ' + arch);
@@ -82,37 +86,40 @@ export function loadModel(path: string, maxBytes = 4 * 1024 ** 3, threads = 1) {
   )
     throw Error('Unsupported model dimensions');
   const tokens = tokenizer.tokens.length;
-  const table = get('token_embd.weight', dim, tokens);
+  const table = matrix('token_embd.weight', dim, tokens);
   const row = (id: number) => {
     if (!Number.isInteger(id) || id < 0 || id >= tokens) throw Error('Invalid token id');
-    return table.slice(id * dim, (id + 1) * dim);
+    return rowOf(table, id, dim);
   };
-  const matrices: Vector[] = [];
-  function bind(w: Vector, bias?: Vector) {
+  const matrices: Matrix[] = [];
+  function bind(w: Matrix, bias?: Vector) {
     matrices.push(w);
     if (bias) matrices.push(bias);
     return (x: Vector[], tails?: Uint8Array) => project(w, x, bias, tails);
   }
   function projection(name: string, cols: number, rows: number) {
     return bind(
-      get(name + '.weight', cols, rows),
+      matrix(name + '.weight', cols, rows),
       has(name + '.bias') ? get(name + '.bias', rows) : undefined,
     );
   }
   function combined(prefix: string, names: string[], widths: number[]) {
     const rows = widths.reduce((a, b) => a + b, 0);
     let bias: Vector | undefined;
+    const parts: MatrixPart[] = [];
     let offset = 0;
     for (const [i, part] of names.entries()) {
       const name = prefix + part;
-      get(name + '.weight', dim, widths[i]);
+      const w = matrix(name + '.weight', dim, widths[i]);
+      if (w instanceof Float32Array) parts.push(w);
+      else parts.push(...w.parts);
       if (has(name + '.bias')) {
         bias ??= allocateWeights(rows, threads > 1);
         bias.set(get(name + '.bias', widths[i]), offset);
       }
       offset += widths[i];
     }
-    return bind(packed.get(prefix + names[0] + '.weight')!, bias);
+    return bind(packed.get(prefix + names[0] + '.weight') ?? { length: rows * dim, parts }, bias);
   }
   function normalization(name: string, width = dim) {
     const w = get(name + '.weight', width),
@@ -157,13 +164,13 @@ export function loadModel(path: string, maxBytes = 4 * 1024 ** 3, threads = 1) {
       values: [] as Vector[],
     };
   });
-  const positions = bert ? get('position_embd.weight', dim, context) : undefined;
+  const positions = bert ? matrix('position_embd.weight', dim, context) : undefined;
   const types = bert
-    ? get('token_types.weight', dim, Number(m['tokenizer.ggml.token_type_count'] ?? 2))
+    ? rowOf(matrix('token_types.weight', dim, Number(m['tokenizer.ggml.token_type_count'] ?? 2)), 0, dim)
     : undefined;
   const embedNorm = bert ? normalization('token_embd_norm') : undefined;
   const outputNorm = bert ? undefined : normalization('output_norm');
-  const output = has('output.weight') ? get('output.weight', dim, tokens) : table;
+  const output = has('output.weight') ? matrix('output.weight', dim, tokens) : table;
   const factors = has('rope_freqs.weight') ? get('rope_freqs.weight', size / 2) : undefined;
   const maxContext = Math.min(context, 8192, Math.floor((512 * 1024 ** 2) / (8 * kv * layers)));
   const history: number[] = [];
@@ -192,7 +199,8 @@ export function loadModel(path: string, maxBytes = 4 * 1024 ** 3, threads = 1) {
       const start = hidden.length;
       for (let i = 0; i < ids.length; i++) {
         const x = row(ids[i]);
-        for (let j = 0; j < dim; j++) x[j] += positions![i * dim + j] + types![j];
+        const position = rowOf(positions!, i, dim);
+        for (let j = 0; j < dim; j++) x[j] += position[j] + types![j];
         hidden.push(embedNorm!(x));
       }
       return { start, end: hidden.length };
@@ -369,6 +377,7 @@ export function loadModel(path: string, maxBytes = 4 * 1024 ** 3, threads = 1) {
 
   return {
     arch,
+    weightBytes,
     close,
     tokenizer,
     maxContext,
@@ -405,5 +414,5 @@ export function loadModel(path: string, maxBytes = 4 * 1024 ** 3, threads = 1) {
 }
 // Custom implementations used by generate() may have no resources to release.
 type LoadedModel = ReturnType<typeof loadModel>;
-export type LanguageModel = Omit<LoadedModel, 'close' | 'embedBatch'> &
-  Partial<Pick<LoadedModel, 'close' | 'embedBatch'>>;
+export type LanguageModel = Omit<LoadedModel, 'close' | 'embedBatch' | 'weightBytes'> &
+  Partial<Pick<LoadedModel, 'close' | 'embedBatch' | 'weightBytes'>>;

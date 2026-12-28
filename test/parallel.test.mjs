@@ -124,3 +124,77 @@ test('nonadjacent tail tokens keep four-lane sums across worker tiles', (t) => {
   assert.deepEqual(projectBatch(w, xs, bias, tails), expected);
   assert.deepEqual(pool.project(w, xs, bias, tails), expected);
 });
+
+test('packed mixed-format GGML projections match dense scoring across worker and tile boundaries', async (t) => {
+  const { readFileSync } = await import('node:fs');
+  const { selectedLogits } = await import('../dist/engine/math.js');
+  const { rowOf, layouts } = await import('../dist/engine/weights.js');
+  const vectors = JSON.parse(readFileSync(new URL('./quant-vectors.json', import.meta.url)));
+  const cols = 256;
+  const parts = [], values = [];
+  for (const [key, [hex]] of Object.entries(vectors)) {
+    const type = Number(key);
+    const [block, stride] = layouts.get(type);
+    if (block === 1) continue;
+    const length = cols * 71;
+    const data = Buffer.alloc(length / block * stride).fill(Buffer.from(hex, 'hex'));
+    const bytes = new Uint8Array(new SharedArrayBuffer(data.length));
+    bytes.set(data);
+    parts.push({ data: bytes, type, length });
+    values.push(decode(data, type));
+  }
+  parts.splice(1, 0, shared(cols * 5));
+  values.splice(1, 0, parts[1]);
+  const length = parts.reduce((sum, v) => sum + v.length, 0);
+  const w = { parts, length }, dense = new Float32Array(length);
+  let at = 0;
+  for (const v of values) {
+    dense.set(v, at);
+    at += v.length;
+  }
+  const bias = shared(length / cols);
+  const pool = createProjector([w, bias], 4);
+  t.after(() => pool.close());
+  for (const count of [1, 2, 4, 7]) {
+    const xs = Array.from({ length: count }, () => shared(cols));
+    const reference = projectBatch(dense, xs, bias);
+    assert.deepEqual(projectBatch(w, xs, bias), reference);
+    assert.deepEqual(pool.project(w, xs, bias), reference);
+  }
+  const ids = [0, 70, 71, 75, 76, 255, 256, length / cols - 1];
+  for (const id of ids) assert.deepEqual(rowOf(w, id, cols), dense.slice(id * cols, (id + 1) * cols));
+  assert.deepEqual(selectedLogits(w, shared(cols), ids), selectedLogits(dense, shared(cols), ids));
+});
+
+test('packed load checks actual storage before allocating and preserves dense mode', async (t) => {
+  const { writeFileSync } = await import('node:fs');
+  const { setup } = await import('./fixture.mjs');
+  const { loadWeights } = await import('../dist/engine/gguf.js');
+  const { file } = await setup(t);
+  const data = Buffer.alloc(96 + 68);
+  data.write('GGUF');
+  data.writeUInt32LE(3, 4);
+  data.writeBigUInt64LE(1n, 8);
+  data.writeBigUInt64LE(1n, 24);
+  data.write('w', 32);
+  data.writeUInt32LE(2, 33);
+  data.writeBigUInt64LE(32n, 37);
+  data.writeBigUInt64LE(2n, 45);
+  data.writeUInt32LE(8, 53);
+  // The 65-byte header is aligned to the next 32-byte boundary.
+  for (const pos of [96, 130]) {
+    data.writeUInt16LE(0x3c00, pos);
+    data.fill(3, pos + 2, pos + 34);
+  }
+  writeFileSync(file, data);
+  const packed = loadWeights(file, 68, true, undefined, true);
+  const w = packed.matrix('w', 32, 2);
+  assert.equal(packed.weightBytes, 68);
+  assert.ok(w.parts[0].data.buffer instanceof SharedArrayBuffer);
+  assert.deepEqual([...projectBatch(w, [new Float32Array(32).fill(1)])[0]], [96, 96]);
+  assert.throws(() => loadWeights(file, 67, true, undefined, true), /weight memory limit/);
+  assert.throws(() => loadWeights(file, 68), /weight memory limit/);
+  assert.equal(loadWeights(file, 256).weightBytes, 256);
+  assert.throws(() => loadModel(file, undefined, 1, { quantized: 'bad' }), /packed or float32/);
+  await assert.rejects(startServer({ port: 0, quantized: 'bad' }), /packed or float32/);
+});

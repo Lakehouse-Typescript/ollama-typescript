@@ -163,9 +163,10 @@ seconds or a string such as `"30s"` or `"5m"`. The default is five minutes. A ne
 resident. Zero releases it after the response. Send an empty generation
 request to load a model, or include `keep_alive: 0` to unload it.
 
-The loader reads weights directly into float32 storage or decodes them
-through a reusable buffer of up to 1 MiB. The default decoded weight budget
-is 4 GiB. Configure `maxWeightBytes` in
+The loader keeps quantized GGUF matrices packed and shares their bytes across threads.
+Each thread decodes tiles of up to 65,536 weights or one full row for wider matrices.
+Dense weights and normalization vectors use float32. The default weight storage budget
+is 4 GiB. Use `startServer({ quantized: 'float32' })` to expand all weights at startup. Configure `maxWeightBytes` in
 `startServer` for a different budget. The attention cache is bounded by the
 model context, 8,192 tokens, and 512 MiB of key/value data. JSON requests
 accept up to 4 MiB, with a separate 8 GiB per-blob default for weights.
