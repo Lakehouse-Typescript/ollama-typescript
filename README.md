@@ -2,7 +2,7 @@
 
 Run language models on your CPU and stream the reply to a CLI or TypeScript client. The local HTTP server also supports structured JSON, function calls and text embeddings.
 
-Node.js 22.15+ · [`ollama-typescript` on npm](https://www.npmjs.com/package/ollama-typescript) · [Features](https://github.com/Lakehouse-Typescript/ollama-typescript/blob/main/FEATURES.md) · [Apache 2.0](LICENSE)
+Node.js 22.15+ · [`ollama-typescript` on npm](https://www.npmjs.com/package/ollama-typescript) · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/ollama-typescript/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/ollama-typescript/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
 ## Quick start
 

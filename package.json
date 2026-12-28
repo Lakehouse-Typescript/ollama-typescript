@@ -53,7 +53,8 @@
   "files": [
     "dist",
     "examples",
-    "FEATURES.md"
+    "FEATURES.md",
+    "GUIDE.md"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json",
