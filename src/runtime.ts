@@ -18,7 +18,7 @@ export function keepAlive(value: unknown = 300) {
 
 interface Result extends Partial<Metrics> {
   done_reason?: BaseResponse['done_reason'];
-  embeddings?: number[][];
+  embeddings?: number[][] | string[];
 }
 export interface Chunk {
   text: string;

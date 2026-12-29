@@ -22,7 +22,7 @@ function align(b) {
 
 // A one-layer transformer with a dominant output row. Zero projections make
 // the residual path deterministic. The default preferred token is "a".
-export function fixture(arch = 'llama', context = 128, preferred = 'a') {
+export function fixture(arch = 'llama', context = 128, preferred = 'a', rows = {}) {
   let n = 256;
   const tokens = Array.from({ length: 256 }, (_, i) =>
     String.fromCharCode((i >= 33 && i <= 126) || (i >= 161 && i <= 172) || i >= 174 ? i : n++),
@@ -61,6 +61,8 @@ export function fixture(arch = 'llama', context = 128, preferred = 'a') {
       Buffer.concat([str(name + '.weight'), u32(shape.length), ...shape.map(u64), u32(0), u64(offset)]),
     );
     const values = new Float32Array(shape.reduce((a, b) => a * b)).fill(fill);
+    if (name === 'token_embd')
+      for (const [id, row] of Object.entries(rows)) values.set(row, Number(id) * 4);
     if (name === 'output')
       values.fill(1, preferred.charCodeAt(0) * 4, (preferred.charCodeAt(0) + 1) * 4);
     const buf = align(Buffer.from(values.buffer));
@@ -86,12 +88,12 @@ export function fixture(arch = 'llama', context = 128, preferred = 'a') {
     ...payload,
   ]);
 }
-export async function setup(t, config = {}, context = 128, preferred = 'a') {
+export async function setup(t, config = {}, context = 128, preferred = 'a', rows) {
   const dir = await mkdtemp(join(tmpdir(), 'ollama-ts-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const store = new ModelStore(dir);
   const file = join(dir, 'tiny.gguf');
-  await writeFile(file, fixture('llama', context, preferred));
+  await writeFile(file, fixture('llama', context, preferred, rows));
   await store.importFile('tiny', file);
   const server = await startServer({ port: 0, store, ...config });
   t.after(() => server.close());

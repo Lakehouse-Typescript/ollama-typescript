@@ -21,7 +21,7 @@ The tables below list supported requests and model formats. The three models in 
 | DELETE | `/api/delete` | Remove the tag and retain cached blobs for reuse |
 | GET | `/v1/models`, `/v1/models/{id}` | OpenAI-compatible model listing and retrieval |
 | POST | `/v1/completions`, `/v1/chat/completions` | Single-choice text output with JSON or SSE and optional streamed usage |
-| POST | `/v1/embeddings` | String inputs with float or base64 output |
+| POST | `/v1/embeddings` | Text or token ID inputs with float or little-endian float32 base64 output |
 
 Native generation, chat, pull, and create routes default to streaming over
 HTTP. The TypeScript client defaults to buffered responses. Native stream
@@ -43,7 +43,11 @@ nanosecond durations. The OpenAI-compatible routes default to JSON.
   BERT batches share matrix work across short texts, with independent
   positions, attention and pooling for each text. Pass an input array to
   `client.embed` or token sequences to `model.embedBatch`. Results follow
-  input order, including duplicates.
+  input order, including duplicates. The server groups identical inputs within
+  a request before dispatch. Each position contributes to the token count.
+- `/v1/embeddings` accepts text, text batches, a token ID list, or a batch
+  of token ID lists. Each list represents one complete input from the
+  model's tokenizer. The server checks IDs against the loaded vocabulary.
 - The supported workload is local text inference. For vision, custom
   template execution, cloud models, and
   authenticated registries, use an upstream server with those capabilities.

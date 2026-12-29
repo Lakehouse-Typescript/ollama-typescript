@@ -12,10 +12,18 @@ export interface Job extends GenerationControls {
   messages?: Message[];
   prompt?: string;
   raw?: boolean;
-  input?: string[];
+  input?: (string | number[])[];
+  inputCounts?: number[];
+  base64?: boolean;
   dimensions?: number;
   truncate?: boolean;
 }
+function encodeEmbedding(vector: number[]) {
+  const bytes = Buffer.allocUnsafe(vector.length * 4);
+  for (let i = 0; i < vector.length; i++) bytes.writeFloatLE(vector[i], i * 4);
+  return bytes.toString('base64');
+}
+
 const port = parentPort!;
 const model = loadModel(workerData.path, workerData.maxBytes, workerData.threads, { quantized: workerData.quantized });
 port.postMessage({ ready: model.maxContext });
@@ -31,22 +39,29 @@ port.on('message', (job: Job) => {
         return port.postMessage({ invalidInput: 'Invalid embedding dimensions' });
       let prompt_eval_count = 0;
       const sequences: number[][] = [];
-      for (const text of input) {
-        let ids = model.tokenizer.encode(text);
+      for (const item of input) {
+        if (Array.isArray(item) && item.some((id) => id < 0 || id >= model.tokenizer.tokens.length))
+          return port.postMessage({ invalidInput: 'Token ID outside the model vocabulary' });
+        let ids = typeof item === 'string' ? model.tokenizer.encode(item) : item;
         if (ids.length > limit) {
           if (job.truncate === false)
             return port.postMessage({ invalidInput: 'Input exceeds the context length' });
-          ids = model.bert ? [...ids.slice(0, limit - 1), ids.at(-1)!] : ids.slice(0, limit);
+          ids =
+            model.bert && typeof item === 'string'
+              ? [...ids.slice(0, limit - 1), ids.at(-1)!]
+              : ids.slice(0, limit);
         }
-        prompt_eval_count += ids.length;
+        prompt_eval_count += ids.length * (job.inputCounts?.[sequences.length] ?? 1);
         sequences.push(ids);
       }
       const vectors = model.bert
         ? model.embedBatch(sequences)
         : sequences.map((ids) => (ids.length ? model.embed(ids) : []));
-      const embeddings = dimensions
-        ? vectors.map((vector) => normalize(Float32Array.from(vector.slice(0, dimensions))))
-        : vectors;
+      const unique =
+        dimensions && dimensions < model.dim
+          ? vectors.map((vector) => normalize(Float32Array.from(vector.slice(0, dimensions))))
+          : vectors;
+      const embeddings = job.base64 ? unique.map(encodeEmbedding) : unique;
       port.postMessage({ result: { embeddings, prompt_eval_count } });
       return;
     }

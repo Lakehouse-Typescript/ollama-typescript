@@ -103,6 +103,36 @@ node node_modules/ollama-typescript/examples/similarity.mjs
 `embed` accepts one string or an array and returns unit vectors in input order.
 The dot product of two unit vectors gives their cosine similarity.
 
+### Share tokenized batches
+
+Send token IDs from the same model and tokenizer to `/v1/embeddings`.
+Each nonempty list is a complete sequence, including any special tokens.
+The endpoint accepts up to 1,024 inputs. Set `truncate: true` to keep the
+prefix of a token sequence that exceeds the context window. Text requests
+use the model's tokenizer and default to truncation.
+
+```js
+const response = await fetch('http://127.0.0.1:11434/v1/embeddings', {
+  method: 'POST',
+  headers: { 'content-type': 'application/json' },
+  body: JSON.stringify({
+    model: 'all-minilm',
+    input: [[101, 5282, 102], [101, 11035, 102], [101, 5282, 102]],
+    encoding_format: 'base64',
+  }),
+});
+if (!response.ok) throw Error(await response.text());
+const { data, usage } = await response.json();
+const bytes = Buffer.from(data[0].embedding, 'base64');
+console.log(bytes.readFloatLE(0), usage.prompt_tokens); // first coordinate and 9 input tokens
+```
+
+The server computes each distinct sequence once per request. Each input
+keeps its original index. Base64 carries little-endian float32 values.
+The default JSON format provides arrays of numbers. Set `dimensions` to
+a smaller width for a normalized prefix or to the model width for the
+full original vector.
+
 ## Create a model
 
 Save the following as `Modelfile` and run the commands below.

@@ -35,7 +35,10 @@ Generation flags: --raw, --temperature N, --seed N, --num-predict N, --num-ctx N
 
 Options:
   -h, --help  Show this help
-  --version   Print the version`;
+  --version   Print the package version
+
+Example:
+  ${cliName} list --host http://127.0.0.1:11434`;
 
 async function main() {
   const {

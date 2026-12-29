@@ -37,6 +37,53 @@ function bool(v: unknown, fallback: boolean) {
   if (typeof v !== 'boolean') bad('Expected boolean');
   return v;
 }
+function embeddingInputs(input: unknown, open: boolean): string[] | number[][] {
+  if (open && Array.isArray(input)) {
+    if (!input.length) bad('Expected at least one embedding input');
+    if (typeof input[0] === 'number' || Array.isArray(input[0])) {
+      const sequences = typeof input[0] === 'number' ? [input] : input;
+      if (!sequences.every((ids) => Array.isArray(ids) && ids.length && ids.every(Number.isSafeInteger)))
+        bad('Expected nonempty lists of token IDs');
+      return sequences;
+    }
+  }
+  if (!Array.isArray(input)) return [string(input, 'input')];
+  if (input.every((v) => typeof v === 'string')) return input;
+  bad('Expected string for input');
+}
+// A batch contains either strings or exact integer sequences. Keep one
+// worker input per distinct prompt while retaining every response index.
+function groupInputs(job: Job, inputs: string[] | number[][]) {
+  if (inputs.length > 1024) bad('At most 1024 inputs per request');
+  if (
+    inputs.length < 2 ||
+    (typeof inputs[0] === 'string' && new Set<string | number[]>(inputs).size === inputs.length)
+  ) {
+    job.input = inputs;
+    return;
+  }
+  const seen = new Map<string, number>();
+  const unique: (string | number[])[] = [];
+  const order: number[] = [];
+  const counts: number[] = [];
+  for (const item of inputs) {
+    const key = typeof item === 'string' ? item : item.join(',');
+    let index = seen.get(key);
+    if (index === undefined) {
+      index = unique.length;
+      seen.set(key, index);
+      unique.push(item);
+      counts.push(0);
+    }
+    order.push(index);
+    counts[index]++;
+  }
+  job.input = unique;
+  if (unique.length < inputs.length) {
+    job.inputCounts = counts;
+    return order;
+  }
+}
 function options(v: unknown): Options {
   const o = object(v === undefined ? {} : v);
   validateOptions(o);
@@ -170,19 +217,21 @@ async function inference(
     )
   )
     bad('Generation controls require chat or generate');
+  let order: number[] | undefined;
   if (embed) {
     const input = legacy ? body.prompt : body.input;
-    if (path === '/api/embed' && input === '') job.input = [];
-    else job.input = Array.isArray(input) ? input.map((v) => string(v, 'input')) : [string(input, 'input')];
-    if (job.input.length > 1024) bad('At most 1024 inputs per request');
-    job.truncate = bool(body.truncate, true);
+    const inputs = path === '/api/embed' && input === '' ? [] : embeddingInputs(input, open);
+    order = groupInputs(job, inputs);
+    job.truncate = bool(body.truncate, !Array.isArray(inputs[0]));
     if (body.dimensions !== undefined) job.dimensions = body.dimensions as number;
     if (
       open &&
       body.encoding_format !== undefined &&
-      !['float', 'base64'].includes(String(body.encoding_format))
+      body.encoding_format !== 'float' &&
+      body.encoding_format !== 'base64'
     )
       bad('Invalid encoding_format');
+    if (open && body.encoding_format === 'base64') job.base64 = true;
   } else if (chat) job.messages = parseMessages(body.messages);
   else {
     job.prompt = string(body.prompt ?? '', 'prompt');
@@ -253,23 +302,17 @@ async function inference(
     completion_tokens = result.eval_count ?? 0;
   const usage = { prompt_tokens, completion_tokens, total_tokens: prompt_tokens + completion_tokens };
   if (embed) {
-    const embeddings = result.embeddings!;
+    const unique = result.embeddings!;
+    const embeddings = order ? order.map((index) => unique[index]) : unique;
     if (legacy) return json(res, { embedding: embeddings[0] });
     if (open)
       return json(res, {
         object: 'list',
         model: name,
-        data: embeddings.map((v, index) => ({
-          index,
-          object: 'embedding',
-          embedding:
-            body.encoding_format === 'base64'
-              ? Buffer.from(Float32Array.from(v).buffer).toString('base64')
-              : v,
-        })),
+        data: embeddings.map((embedding, index) => ({ index, object: 'embedding', embedding })),
         usage: { prompt_tokens, total_tokens: prompt_tokens },
       });
-    return json(res, { model: name, ...result, total_duration });
+    return json(res, { model: name, ...result, embeddings, total_duration });
   }
   if (open) {
     const finish_reason = calls ? 'tool_calls' : result.done_reason === 'length' ? 'length' : 'stop';
