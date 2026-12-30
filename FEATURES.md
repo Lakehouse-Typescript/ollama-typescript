@@ -99,6 +99,10 @@ An empty intersection fails before generation.
 Run `npm run build && node scripts/benchmark-grammar.mjs` to measure schema
 compilation and byte matching on a CPU without loading model weights.
 
+The OpenAI-compatible chat route accepts developer instructions as system
+messages and joins text content parts with a newline. Native clients use
+plain text messages.
+
 ## Function calls
 
 Chat accepts [function tools](https://docs.ollama.com/capabilities/tool-calling)
@@ -129,7 +133,9 @@ the byte arrays to reconstruct characters split across tokens.
 
 OpenAI-compatible chat returns `choices[].logprobs.content`. Text completions
 accept an integer `logprobs` count and return token, log probability,
-alternative, and text offset arrays. The offsets count Unicode code points
+alternative, and text offset arrays. Each text alternatives map includes
+the sampled token, even when a grammar selects it outside the top scores.
+The offsets count Unicode code points
 from the start of the completion. Tokens that split one UTF-8 character
 share its starting offset in both streamed and buffered responses.
 

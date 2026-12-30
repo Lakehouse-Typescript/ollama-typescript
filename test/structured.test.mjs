@@ -348,6 +348,52 @@ test('OpenAI-compatible JSON schema, text offsets and streamed chat scores', asy
   assert.equal(data.pop(), 'data: [DONE]');
   assert.equal(JSON.parse(data[0].slice(6)).choices[0].logprobs.content[0].token, 'a');
 });
+test('compatible chat maps developer instructions and preserves text part boundaries', async (t) => {
+  const { post } = await setup(t);
+  const path = '/v1/chat/completions';
+  const prompt = [
+    { role: 'developer', content: 'Reply briefly.' },
+    { role: 'user', content: [{ type: 'text', text: 'first' }, { type: 'text', text: 'second' }] },
+  ];
+  const plain = [
+    { role: 'system', content: 'Reply briefly.' },
+    { role: 'user', content: 'first\nsecond' },
+  ];
+  assert.deepEqual(parseMessages(prompt, true), plain);
+  const request = { model, temperature: 0, max_tokens: 3 };
+  const result = await (await post(path, { ...request, messages: prompt })).json();
+  const reference = await (await post(path, { ...request, messages: plain })).json();
+  assert.equal(result.choices[0].message.content, 'aaa');
+  assert.deepEqual(result.usage, reference.usage);
+  assert.equal((await post('/api/chat', { model, messages: prompt })).status, 400);
+  for (const part of [{ type: 'image_url', image_url: {} }, { type: 'text', text: 42 }]) {
+    const messages = [{ role: 'user', content: [part] }];
+    assert.equal((await post(path, { model, messages })).status, 400);
+  }
+});
+
+test('text completions retain the sampled token outside the highest scoring alternatives', async (t) => {
+  const { post } = await setup(t);
+  const request = {
+    model,
+    prompt: 'hi',
+    temperature: 0,
+    logprobs: 1,
+    response_format: { type: 'json_schema', json_schema: { schema: { const: 'z' } } },
+  };
+  const path = '/v1/completions';
+  const { logprobs } = (await (await post(path, request)).json()).choices[0];
+  assert.deepEqual(logprobs.tokens, ['"', 'z', '"']);
+  for (const [i, token] of logprobs.tokens.entries()) {
+    assert.equal(logprobs.top_logprobs[i][token], logprobs.token_logprobs[i]);
+    assert.ok(logprobs.top_logprobs[i].a > logprobs.token_logprobs[i]);
+  }
+  const response = await post(path, { ...request, stream: true });
+  const frames = (await response.text()).trim().split('\n\n').slice(0, -1);
+  const scores = frames.flatMap((frame) => JSON.parse(frame.slice(6)).choices[0].logprobs?.top_logprobs ?? []);
+  assert.deepEqual(scores, logprobs.top_logprobs);
+});
+
 test('completion offsets agree across buffered and streamed tokens splitting UTF-8', async (t) => {
   const { post } = await setup(t);
   const value = 'àộ🌊x';

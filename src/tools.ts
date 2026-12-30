@@ -9,17 +9,33 @@ function nameOf(value: unknown): string {
     throw Error('Invalid tool name');
   return value;
 }
-export function parseMessages(input: unknown): Message[] {
+function textContent(content: unknown, compatible: boolean): string {
+  if (typeof content === 'string') { return content; }
+  if (!compatible || !Array.isArray(content)) { throw Error('Expected text content'); }
+  return content
+    .map((part) => {
+      const item = record(part);
+      if (item.type !== 'text' || typeof item.text !== 'string') {
+        throw Error('Expected text content parts');
+      }
+      return item.text;
+    })
+    .join('\n');
+}
+
+export function parseMessages(input: unknown, compatible = false): Message[] {
   if (!Array.isArray(input)) throw Error('Expected messages array');
   const pending: { name: string; id?: string }[] = [];
   const messages = input.map((raw) => {
     const m = record(raw);
     if (m.images) throw Error('Only text messages are supported');
-    const { role } = m;
+    const role = compatible && m.role === 'developer' ? 'system' : m.role;
     if (role !== 'user' && role !== 'system' && role !== 'assistant' && role !== 'tool')
       throw Error('Invalid message role');
-    const content = m.content ?? (role === 'assistant' && m.tool_calls ? '' : undefined);
-    if (typeof content !== 'string') throw Error('Expected text content');
+    const content = textContent(
+      m.content ?? (role === 'assistant' && m.tool_calls ? '' : undefined),
+      compatible,
+    );
     const msg: Message = { role, content };
     if (role === 'tool') {
       const i = pending.findIndex((t) =>

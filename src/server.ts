@@ -39,7 +39,7 @@ function openScores(chat: boolean, rows: Logprob[], textOffset: (row: Logprob) =
       tokens: rows.map((r) => r.token),
       token_logprobs: rows.map((r) => r.logprob),
       top_logprobs: rows.map((r) =>
-        Object.fromEntries((r.top_logprobs ?? []).map((t) => [t.token, t.logprob])),
+        Object.fromEntries([...(r.top_logprobs ?? []), r].map((t) => [t.token, t.logprob])),
       ),
       text_offset: rows.map(textOffset),
     },
@@ -128,8 +128,9 @@ async function inference(
     )
       bad('Invalid encoding_format');
     if (open && body.encoding_format === 'base64') job.base64 = true;
-  } else if (chat) job.messages = parseMessages(body.messages);
-  else {
+  } else if (chat) {
+    job.messages = parseMessages(body.messages, open);
+  } else {
     job.prompt = string(body.prompt ?? '', 'prompt');
     job.raw = bool(body.raw, open);
     if (job.raw && body.system !== undefined) bad('Raw prompts include their own system text');
