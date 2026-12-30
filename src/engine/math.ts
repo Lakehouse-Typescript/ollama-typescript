@@ -1,4 +1,4 @@
-import { unpack, type Matrix } from './weights.js';
+import { tryProjectPackedRows, unpack, type Matrix } from './weights.js';
 export type Vector = Float32Array;
 export function linear(w: Vector, x: Vector, b?: Vector): Vector {
   const n = x.length,
@@ -215,28 +215,55 @@ export function projectRows(
   last: number,
   singles?: Uint8Array,
 ) {
-  const n = inputs[0].length;
-  if (!(w instanceof Float32Array)) {
-    const scratch = n > tile.length ? new Float32Array(n) : tile;
-    const capacity = Math.floor(scratch.length / n);
-    let base = 0;
-    for (const part of w.parts) {
-      const end = base + part.length / n;
-      const limit = Math.min(last, end);
-      for (let i = Math.max(first, base); i < limit; i += capacity) {
-        const count = Math.min(capacity, limit - i);
-        const offset = (i - base) * n;
-        const dense = part instanceof Float32Array
-          ? part.subarray(offset, offset + count * n)
-          : unpack(part, offset, scratch.subarray(0, count * n));
-        projectRows(dense, inputs, bias?.subarray(i, i + count),
-          outputs.map((v) => v.subarray(i, i + count)), 0, count, singles);
-      }
-      base = end;
-      if (base >= last) break;
-    }
-    return;
+  if (w instanceof Float32Array) {
+    return projectDenseRows(w, inputs, bias, outputs, first, last, singles);
   }
+  const n = inputs[0].length;
+  const scratch = n > tile.length ? new Float32Array(n) : tile;
+  const capacity = Math.floor(scratch.length / n);
+  let end = 0;
+  for (const part of w.parts) {
+    const base = end;
+    if (base >= last) {
+      break;
+    }
+    end += part.length / n;
+    const start = Math.max(first, base);
+    const limit = Math.min(last, end);
+    if (start >= limit) {
+      continue;
+    }
+    if (
+      inputs.length === 1 &&
+      !(part instanceof Float32Array) &&
+      tryProjectPackedRows(part, (start - base) * n, inputs[0], bias, outputs[0], start, limit)
+    ) {
+      continue;
+    }
+    for (let i = start; i < limit; i += capacity) {
+      const count = Math.min(capacity, limit - i);
+      const offset = (i - base) * n;
+      const dense = part instanceof Float32Array
+        ? part.subarray(offset, offset + count * n)
+        : unpack(part, offset, scratch.subarray(0, count * n));
+      projectDenseRows(
+        dense, inputs, bias?.subarray(i, i + count),
+        outputs.map((v) => v.subarray(i, i + count)), 0, count, singles,
+      );
+    }
+  }
+}
+
+function projectDenseRows(
+  w: Vector,
+  inputs: Vector[] | Float64Array[],
+  bias: Vector | undefined,
+  outputs: Vector[],
+  first: number,
+  last: number,
+  singles?: Uint8Array,
+) {
+  const n = inputs[0].length;
   let pending = -1;
   for (let t = 0; t < inputs.length;) {
     // Pair tail tokens even across sequences. Their outputs are independent

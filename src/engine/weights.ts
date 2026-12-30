@@ -27,78 +27,156 @@ export function allocateWeights(length: number, shared: boolean) {
 
 export function decode(data: Buffer, type: number, destination: Float32Array | boolean = false) {
   const layout = layouts.get(type);
-  if (!layout || data.length % layout[1]) throw Error('Invalid weight block');
+  if (!layout || data.length % layout[1]) {
+    throw Error('Invalid weight block');
+  }
   const [block, stride] = layout;
   const length = (data.length / stride) * block;
   const out = typeof destination === 'boolean' ? allocateWeights(length, destination) : destination;
-  if (out.length !== length) throw Error('Invalid weight destination length');
-  // Keep the common dense formats out of the quantized block dispatch loop.
+  if (out.length !== length) {
+    throw Error('Invalid weight destination length');
+  }
+  // Dispatch once per tile so each decoder uses fixed block dimensions.
   if (type === 1) {
     const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
-    for (let i = 0; i < length; i++) out[i] = halves[view.getUint16(i * 2, true)];
+    for (let i = 0; i < length; i++) {
+      out[i] = halves[view.getUint16(i * 2, true)];
+    }
     return out;
   }
   if (type === 0) {
     const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
-    for (let i = 0; i < length; i++) out[i] = view.getFloat32(i * 4, true);
+    for (let i = 0; i < length; i++) {
+      out[i] = view.getFloat32(i * 4, true);
+    }
     return out;
   }
-  const signed = new Int8Array(data.buffer, data.byteOffset, data.byteLength);
-  const bits = new Uint32Array(out.buffer, out.byteOffset, out.length);
-  const half = (p: number) => halves[data[p] | (data[p + 1] << 8)];
-  for (let p = 0, i = 0; p < data.length; p += stride, i += block) {
-    if (type === 30) {
-      bits[i] = data.readUInt16LE(p) << 16;
-      continue;
+  if (type === 30) {
+    const bits = new Uint32Array(out.buffer, out.byteOffset, out.length);
+    for (let i = 0; i < length; i++) {
+      bits[i] = data.readUInt16LE(i * 2) << 16;
     }
-    if (type === 14) {
-      // Q6_K packs four groups of high bits into each byte.
-      const d = half(p + 208);
-      // Each run of 16 values shares a scale and the same bit positions.
-      for (let group = 0; group < 16; group++) {
-        const base = group >> 3,
-          lane = (group & 1) * 16;
-        const lo = p + base * 64 + ((group >> 1) & 1) * 32 + lane;
-        const hi = p + 128 + base * 32 + lane;
-        const scale = d * signed[p + 192 + group];
-        for (let j = 0; j < 16; j++) {
-          const low = (data[lo + j] >> (group & 4)) & 15;
-          const high = (data[hi + j] >> (group & 6)) & 3;
-          out[i + group * 16 + j] = scale * (low + 16 * high - 32);
-        }
+    return out;
+  }
+  if (type === 14) {
+    return decodeQ6K(data, out);
+  }
+  if (type === 12 || type === 13) {
+    return decodeQ4Q5K(data, stride, out);
+  }
+  if (type === 8) {
+    const signed = new Int8Array(data.buffer, data.byteOffset, data.byteLength);
+    for (let p = 0, i = 0; p < data.length; p += 34, i += 32) {
+      const scale = halves[data[p] | (data[p + 1] << 8)];
+      for (let j = 0; j < 32; j += 4) {
+        out[i + j] = scale * signed[p + j + 2];
+        out[i + j + 1] = scale * signed[p + j + 3];
+        out[i + j + 2] = scale * signed[p + j + 4];
+        out[i + j + 3] = scale * signed[p + j + 5];
       }
-      continue;
     }
-    const d = half(p);
-    if (type === 12 || type === 13) {
-      const min = half(p + 2);
-      for (let g = 0; g < 8; g++) {
-        const a = data[p + 4 + (g % 4)],
-          b = data[p + 8 + (g % 4)],
-          c = data[p + 12 + (g % 4)];
-        const scale = d * (g < 4 ? a & 63 : (c & 15) | ((a >> 6) << 4));
-        const bias = min * (g < 4 ? b & 63 : (c >> 4) | ((b >> 6) << 4));
-        const base = p + (type === 13 ? 48 : 16) + (g >> 1) * 32;
-        for (let k = 0; k < 32; k++) {
-          const lo = (data[base + k] >> ((g & 1) * 4)) & 15;
-          const hi = type === 13 ? ((data[p + 16 + k] >> g) & 1) * 16 : 0;
-          out[i + g * 32 + k] = scale * (lo + hi) - bias;
-        }
-      }
-    } else if (type === 8) {
-      for (let j = 0; j < 32; j++) out[i + j] = d * signed[p + 2 + j];
-    } else {
-      const five = type === 6 || type === 7;
-      const bias = type & 1 ? half(p + 2) : 0;
-      const high = five ? data.readUInt32LE(p + stride - 20) : 0;
-      // The low and high nibbles encode two runs of 16 weights.
-      const zero = five ? 16 : 8;
-      for (let j = 0; j < 16; j++) {
+    return out;
+  }
+  return decodeQ4Q5(data, type, stride, out);
+}
+
+function decodeQ4Q5(data: Uint8Array, type: number, stride: number, out: Float32Array) {
+  // Q4 and Q5 store the first 16 weights in the low nibbles, then the
+  // next 16 in the high nibbles. Q5 has a separate fifth bit per weight.
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  if (type & 1) {
+    // Q4_1 and Q5_1 store an explicit minimum instead of a fixed zero point.
+    for (let p = 0, i = 0; p < data.length; p += stride, i += 32) {
+      const scale = halves[view.getUint16(p, true)];
+      const min = halves[view.getUint16(p + 2, true)];
+      let high = type === 7 ? view.getUint32(p + 4, true) : 0;
+      for (let j = 0; j < 16; j++, high >>>= 1) {
         const packed = data[p + stride - 16 + j];
-        const a = (packed & 15) | (((high >>> j) & 1) << 4);
-        const b = (packed >> 4) | (((high >>> (j + 16)) & 1) << 4);
-        out[i + j] = type & 1 ? d * a + bias : d * (a - zero);
-        out[i + j + 16] = type & 1 ? d * b + bias : d * (b - zero);
+        out[i + j] = scale * ((packed & 15) | ((high & 1) << 4)) + min;
+        out[i + j + 16] = scale * ((packed >> 4) | ((high >>> 12) & 16)) + min;
+      }
+    }
+    return out;
+  }
+
+  const five = type === 6, zero = five ? 16 : 8;
+  for (let p = 0, i = 0; p < data.length; p += stride, i += 32) {
+    const scale = halves[view.getUint16(p, true)];
+    let high = five ? view.getUint32(p + 2, true) : 0;
+    const base = p + stride - 16;
+    // Consume four bits from each half of the Q5 high-bit word at once.
+    for (let j = 0; j < 16; j += 4, high >>>= 4) {
+      const a = data[base + j], b = data[base + j + 1],
+        c = data[base + j + 2], d = data[base + j + 3];
+      out[i + j] = scale * ((a & 15) + ((high & 1) << 4) - zero);
+      out[i + j + 1] = scale * ((b & 15) + ((high & 2) << 3) - zero);
+      out[i + j + 2] = scale * ((c & 15) + ((high & 4) << 2) - zero);
+      out[i + j + 3] = scale * ((d & 15) + ((high & 8) << 1) - zero);
+      out[i + j + 16] = scale * ((a >> 4) + ((high >>> 12) & 16) - zero);
+      out[i + j + 17] = scale * ((b >> 4) + ((high >>> 13) & 16) - zero);
+      out[i + j + 18] = scale * ((c >> 4) + ((high >>> 14) & 16) - zero);
+      out[i + j + 19] = scale * ((d >> 4) + ((high >>> 15) & 16) - zero);
+    }
+  }
+  return out;
+}
+
+// Groups 4..7 split their six-bit parameters between the spare bits
+// of groups 0..3 and the low (scale) or high (minimum) nibble.
+function kParam(data: Uint8Array, p: number, group: number, shift: 0 | 4) {
+  const index = p + 4 + (group & 3);
+  const v = data[index + shift];
+  return group < 4 ? v & 63 : ((v >> 6) << 4) | ((data[index + 8] >> shift) & 15);
+}
+
+function decodeQ4Q5K(data: Uint8Array, stride: number, out: Float32Array) {
+  const five = stride === 176;
+  for (let p = 0, i = 0; p < data.length; p += stride, i += 256) {
+    const d = halves[data[p] | (data[p + 1] << 8)];
+    const min = halves[data[p + 2] | (data[p + 3] << 8)];
+    // Adjacent groups share every byte of the nibble stream.
+    for (let g = 0; g < 8; g += 2) {
+      const s0 = d * kParam(data, p, g, 0),
+        s1 = d * kParam(data, p, g + 1, 0);
+      const m0 = min * kParam(data, p, g, 4),
+        m1 = min * kParam(data, p, g + 1, 4);
+      const base = p + (five ? 48 : 16) + g * 16;
+      const dest = i + g * 32;
+      for (let j = 0; j < 32; j++) {
+        const x = data[base + j];
+        const high = five ? data[p + 16 + j] >> g : 0;
+        out[dest + j] = s0 * ((x & 15) | ((high & 1) << 4)) - m0;
+        out[dest + j + 32] = s1 * ((x >> 4) | ((high & 2) << 3)) - m1;
+      }
+    }
+  }
+  return out;
+}
+
+function decodeQ6K(data: Uint8Array, out: Float32Array) {
+  const signed = new Int8Array(data.buffer, data.byteOffset, data.byteLength);
+  for (let p = 0, i = 0; p < data.length; p += 210, i += 256) {
+    const d = halves[data[p + 208] | (data[p + 209] << 8)];
+    // One byte supplies the top two bits of four weights 32 positions apart.
+    for (let group = 0; group < 4; group++) {
+      const half = group >> 1,
+        lane = group & 1;
+      const lo = p + half * 64 + lane * 16,
+        hi = p + 128 + group * 16;
+      const s = p + 192 + half * 8 + lane;
+      const s0 = d * signed[s],
+        s1 = d * signed[s + 2],
+        s2 = d * signed[s + 4],
+        s3 = d * signed[s + 6];
+      const dest = i + half * 128 + lane * 16;
+      for (let j = 0; j < 16; j++) {
+        const a = data[lo + j],
+          b = data[lo + j + 32],
+          high = data[hi + j];
+        out[dest + j] = s0 * ((a & 15) + ((high & 3) << 4) - 32);
+        out[dest + j + 32] = s1 * ((b & 15) + ((high & 12) << 2) - 32);
+        out[dest + j + 64] = s2 * ((a >> 4) + (high & 48) - 32);
+        out[dest + j + 96] = s3 * ((b >> 4) + ((high & 192) >> 2) - 32);
       }
     }
   }
@@ -114,6 +192,70 @@ export interface Quantized {
 }
 export type MatrixPart = Float32Array | Quantized;
 export type Matrix = Float32Array | { length: number; parts: MatrixPart[] };
+
+// A half-precision scale times a signed 4, 5 or 8 bit integer is exactly
+// representable in float32. These symmetric formats can skip the decode
+// tile for one token. Keep the same four sums and order as linearRows.
+export function tryProjectPackedRows(
+  part: Quantized,
+  offset: number,
+  x: Float32Array | Float64Array,
+  bias: Float32Array | undefined,
+  y: Float32Array,
+  first: number,
+  last: number,
+) {
+  const { type, data } = part;
+  if (type === 8) {
+    const signed = new Int8Array(data.buffer, data.byteOffset, data.byteLength);
+    let p = (offset / 32) * 34;
+    for (let r = first; r < last; r++) {
+      let a = 0, b = 0, c = 0, d = 0;
+      for (let i = 0; i < x.length; i += 32, p += 34) {
+        const scale = halves[data[p] | (data[p + 1] << 8)];
+        for (let j = 0; j < 32; j += 4) {
+          a += scale * signed[p + j + 2] * x[i + j];
+          b += scale * signed[p + j + 3] * x[i + j + 1];
+          c += scale * signed[p + j + 4] * x[i + j + 2];
+          d += scale * signed[p + j + 5] * x[i + j + 3];
+        }
+      }
+      y[r] = a + b + c + d + (bias?.[r] ?? 0);
+    }
+    return true;
+  }
+  if (type !== 2 && type !== 6) {
+    return false;
+  }
+
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  const stride = type === 6 ? 22 : 18;
+  const zero = type === 6 ? 16 : 8;
+  let p = (offset / 32) * stride;
+  for (let r = first; r < last; r++) {
+    let a = 0, b = 0, c = 0, d = 0;
+    for (let i = 0; i < x.length; i += 32, p += stride) {
+      const scale = halves[view.getUint16(p, true)];
+      let high = type === 6 ? view.getUint32(p + 2, true) : 0;
+      const base = p + stride - 16;
+      // Finish the low nibbles before the high ones to preserve rounding.
+      for (let j = 0; j < 16; j += 4, high >>>= 4) {
+        a += scale * ((data[base + j] & 15) + ((high & 1) << 4) - zero) * x[i + j];
+        b += scale * ((data[base + j + 1] & 15) + ((high & 2) << 3) - zero) * x[i + j + 1];
+        c += scale * ((data[base + j + 2] & 15) + ((high & 4) << 2) - zero) * x[i + j + 2];
+        d += scale * ((data[base + j + 3] & 15) + ((high & 8) << 1) - zero) * x[i + j + 3];
+      }
+      for (let j = 0; j < 16; j += 4, high >>>= 4) {
+        a += scale * ((data[base + j] >> 4) + ((high & 1) << 4) - zero) * x[i + j + 16];
+        b += scale * ((data[base + j + 1] >> 4) + ((high & 2) << 3) - zero) * x[i + j + 17];
+        c += scale * ((data[base + j + 2] >> 4) + ((high & 4) << 2) - zero) * x[i + j + 18];
+        d += scale * ((data[base + j + 3] >> 4) + ((high & 8) << 1) - zero) * x[i + j + 19];
+      }
+    }
+    y[r] = a + b + c + d + (bias?.[r] ?? 0);
+  }
+  return true;
+}
 
 export function unpack(part: Quantized, offset: number, out: Float32Array) {
   const [block, stride] = layouts.get(part.type)!;

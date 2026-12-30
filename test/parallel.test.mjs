@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { startServer, loadModel } from '../dist/index.js';
-import { projectBatch } from '../dist/engine/math.js';
+import { projectBatch, selectedLogits } from '../dist/engine/math.js';
 import { createProjector } from '../dist/engine/parallel.js';
-import { decode } from '../dist/engine/weights.js';
+import { decode, layouts, rowOf } from '../dist/engine/weights.js';
 
 function shared(length) {
   const data = new Float32Array(new SharedArrayBuffer(length * 4));
@@ -86,8 +86,7 @@ test('mixed projection batches retain each input’s tail reduction order', (t) 
   }
 });
 
-test('paired-row decode preserves float32 results across worker tiles and sparse rows', async (t) => {
-  const { selectedLogits } = await import('../dist/engine/math.js');
+test('paired-row decode preserves float32 results across worker tiles and sparse rows', (t) => {
   const columns = 896,
     rows = 259;
   const w = shared(columns * rows),
@@ -127,8 +126,6 @@ test('nonadjacent tail tokens keep four-lane sums across worker tiles', (t) => {
 
 test('packed mixed-format GGML projections match dense scoring across worker and tile boundaries', async (t) => {
   const { readFileSync } = await import('node:fs');
-  const { selectedLogits } = await import('../dist/engine/math.js');
-  const { rowOf, layouts } = await import('../dist/engine/weights.js');
   const vectors = JSON.parse(readFileSync(new URL('./quant-vectors.json', import.meta.url)));
   const cols = 256;
   const parts = [], values = [];
@@ -164,6 +161,55 @@ test('packed mixed-format GGML projections match dense scoring across worker and
   const ids = [0, 70, 71, 75, 76, 255, 256, length / cols - 1];
   for (const id of ids) assert.deepEqual(rowOf(w, id, cols), dense.slice(id * cols, (id + 1) * cols));
   assert.deepEqual(selectedLogits(w, shared(cols), ids), selectedLogits(dense, shared(cols), ids));
+});
+
+test('direct packed dots keep row offsets and four-lane rounding for Q4_0, Q5_0 and Q8_0', (t) => {
+  const cols = 96, rows = 513;
+  const dense = new Float32Array(3 * rows * cols);
+  const parts = [2, 6, 8].map((type, index) => {
+    const [block, stride] = layouts.get(type);
+    const length = rows * cols;
+    const bytes = new SharedArrayBuffer(3 + (length / block) * stride);
+    const data = Buffer.from(bytes, 3);
+    // Each row starts at a different point in the block pattern. Include
+    // a negative scale, a subnormal and the largest finite half.
+    const scales = [0x3c00, 0xb401, 0x0001, 0x7bff, 0x3800];
+    for (let p = 0, i = 0; p < data.length; p += stride, i++) {
+      data.writeUInt16LE(scales[i % scales.length], p);
+      for (let j = 2; j < stride; j++) {
+        data[p + j] = i * 17 + j * 31;
+      }
+    }
+    // The first row is all ones. A left-to-right sum would lose the 1
+    // between the large cancelling terms of the input below.
+    const ones = { 2: 0x99, 6: 0x11, 8: 1 };
+    for (let p = 0; p < (cols / block) * stride; p += stride) {
+      data.writeUInt16LE(0x3c00, p);
+      data.fill(ones[type], p + 2, p + stride);
+      if (type === 6) {
+        data.writeUInt32LE(0xffffffff, p + 2);
+      }
+    }
+    dense.set(decode(data, type), index * length);
+    return { type, data: new Uint8Array(bytes, 3), length };
+  });
+  const w = { parts, length: dense.length };
+  const bias = shared(rows * parts.length);
+  const pool = createProjector([w, bias], 4);
+  t.after(() => pool.close());
+  const cancel = new Float32Array(cols);
+  cancel.set([2 ** 60, 1, 0, 0, -(2 ** 60)]);
+  const ids = [2 * rows + 1, 0, rows - 1, rows, 2 * rows - 1, 2 * rows, 3 * rows - 1];
+  for (const x of [cancel, shared(cols)]) {
+    const expected = projectBatch(dense, [x], bias);
+    assert.deepEqual(projectBatch(w, [x], bias), expected);
+    assert.deepEqual(pool.project(w, [x], bias), expected);
+    assert.deepEqual(selectedLogits(w, x, ids), selectedLogits(dense, x, ids));
+  }
+  const sparse = selectedLogits(w, cancel, ids);
+  for (const id of [0, rows, 2 * rows]) {
+    assert.equal(sparse[id], 1);
+  }
 });
 
 test('packed load checks actual storage before allocating and preserves dense mode', async (t) => {
