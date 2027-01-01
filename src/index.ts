@@ -14,3 +14,4 @@ export {
 } from './engine/index.js';
 export { parseModelfile } from './modelfile.js';
 export { isOllamaError } from './error-catalog.js';
+export type { Header as GGUFHeader, Metadata as GGUFMetadata } from './engine/gguf.js';

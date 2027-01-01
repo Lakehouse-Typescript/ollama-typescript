@@ -2,7 +2,7 @@
 
 Run a GGUF language model locally on your CPU. Chat from the command line or stream replies to a TypeScript client. The Node.js server also handles structured JSON, function calls and text embeddings.
 
-Node.js 22.15+ · [`ollama-typescript` on npm](https://www.npmjs.com/package/ollama-typescript) · [Quick start](#quick-start) · [CLI](#command-line) · [Features](https://github.com/Lakehouse-Typescript/ollama-typescript/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/ollama-typescript/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
+Node.js 22.15+ · [`ollama-typescript` on npm](https://www.npmjs.com/package/ollama-typescript) · [Quick start](#quick-start) · [Install from source](#install-from-source) · [CLI](#command-line) · [Features](https://github.com/Lakehouse-Typescript/ollama-typescript/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/ollama-typescript/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
 ## Quick start
 
@@ -52,3 +52,15 @@ Use `npx ollama --help` for options and `npx ollama --version` to check the inst
 With the server running, compare `npx ollama list` with `npx ollama ps`. The first shows available models and the second shows which ones are loaded. The [streaming example](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs/blob/main/docs/guides/independent-packages.md#stream-a-chat-response) exercises a multilingual reply.
 
 [Model sizes](https://github.com/Lakehouse-Typescript/ollama-typescript/blob/main/GUIDE.md#models-and-memory) · [Structured JSON](https://github.com/Lakehouse-Typescript/ollama-typescript/blob/main/GUIDE.md#generate-structured-json) · [Embeddings](https://github.com/Lakehouse-Typescript/ollama-typescript/blob/main/GUIDE.md#compute-embeddings) · [Serve a model](https://github.com/Lakehouse-Typescript/ollama-typescript/blob/main/GUIDE.md#embed-the-server)
+
+## Install from source
+
+From the repository root, install this checkout in a temporary project. The last command prints the version of the installed `ollama` CLI.
+
+```sh
+npm install
+app=$(mktemp -d)
+npm pack --silent --pack-destination "$app"
+npm --prefix "$app" install "$app"/*.tgz
+"$app/node_modules/.bin/ollama" --version
+```
