@@ -336,6 +336,39 @@ export function* generateParts(
   controls: GenerationControls = {},
   check = () => {},
 ) {
+  return yield* generateWithContext(model, prompt, options, controls, check, (part) => part);
+}
+
+// A suspended generator owns its cache. Retain one completed cache for prompt retries.
+type Context = ReturnType<NonNullable<LanguageModel['createContext']>>;
+const idleContexts = new WeakMap<LanguageModel, Context>();
+
+function* generateWithContext<T>(
+  model: LanguageModel,
+  prompt: string,
+  options: Options,
+  controls: GenerationControls,
+  check: () => void,
+  emit: (part: GenerationPart) => T,
+) {
+  const context = idleContexts.get(model) ?? model.createContext?.();
+  idleContexts.delete(model);
+  try {
+    return yield* decodeParts(model, context ?? model, prompt, options, controls, check, emit);
+  } finally {
+    if (context) idleContexts.set(model, context);
+  }
+}
+
+function* decodeParts<T>(
+  model: LanguageModel,
+  context: Pick<LanguageModel, 'logits' | 'next'>,
+  prompt: string,
+  options: Options,
+  controls: GenerationControls,
+  check: () => void,
+  emit: (part: GenerationPart) => T,
+) {
   validateOptions(options);
   const { format, logprobs, top_logprobs = 0 } = controls;
   if (
@@ -358,7 +391,7 @@ export function* generateParts(
   let selection = constraint && allowedTokens(tokenizer, constraint);
   // Reported probabilities always use the full, unmasked distribution.
   const projectedRows = () => (!logprobs && Array.isArray(selection) ? selection : undefined);
-  let logits = model.logits(ids, check, projectedRows());
+  let logits = context.logits(ids, check, projectedRows());
   const promptTime = process.hrtime.bigint();
   const prompt_eval_count = ids.length;
   let eval_count = 0,
@@ -391,14 +424,14 @@ export function* generateParts(
     if (logprobs) pending.push(probability(model, logits, id, top_logprobs));
     const decoded = decoder.decode(bytes, { stream: true });
     const piece = filter?.push(decoded) ?? { text: decoded, done: constraint?.finished };
-    if (piece.text) yield part(piece.text);
+    if (piece.text) yield emit(part(piece.text));
     if (piece.done) {
       stopped = true;
       break;
     }
     if (i + 1 < count) {
       if (constraint) selection = allowedTokens(tokenizer, constraint);
-      logits = model.next(id, check, projectedRows());
+      logits = context.next(id, check, projectedRows());
     }
   }
   if (constraint && !constraint.complete)
@@ -410,7 +443,7 @@ export function* generateParts(
     const last = filter?.push(tail) ?? { text: tail, done: false };
     stopped = last.done;
     const rest = last.text + (filter?.flush() ?? '');
-    if (rest) yield part(rest);
+    if (rest) yield emit(part(rest));
   }
   return {
     done_reason: stopped || endToken || constraint?.complete ? ('stop' as const) : ('length' as const),
@@ -428,10 +461,5 @@ export function* generate(
   check = () => {},
   controls: GenerationControls = {},
 ) {
-  const stream = generateParts(model, prompt, options, controls, check);
-  for (;;) {
-    const { done, value } = stream.next();
-    if (done) return value;
-    yield value.text;
-  }
+  return yield* generateWithContext(model, prompt, options, controls, check, (part) => part.text);
 }

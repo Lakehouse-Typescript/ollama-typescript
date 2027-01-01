@@ -121,3 +121,11 @@ test('acknowledgements release response bodies without waiting for cleanup', { t
   assert.equal(await client.hasBlob('sha256:test'), true);
   assert.equal(canceled, 4);
 });
+
+test('connection errors identify the server and preserve cancellation', async () => {
+  const cause = new TypeError('fetch failed');
+  const client = new Ollama({ host: 'localhost:1234', fetch: async () => { throw cause; } });
+  await assert.rejects(client.list(), { message: /localhost:1234.*ollama serve/, cause });
+  const cancelled = new DOMException('cancelled', 'AbortError');
+  await assert.rejects(new Ollama({ fetch: async () => { throw cancelled; } }).list(), e => e === cancelled);
+});

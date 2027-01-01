@@ -121,7 +121,15 @@ export class Ollama {
     signal?.throwIfAborted();
     const headers = new Headers(this.headers);
     if (typeof body === 'string') headers.set('content-type', 'application/json');
-    const response = await this.request(this.host + '/api/' + path, { method, body, headers, signal });
+    let response: Response;
+    try {
+      response = await this.request(this.host + '/api/' + path, { method, body, headers, signal });
+    } catch (cause) {
+      signal?.throwIfAborted();
+      if (cause instanceof Error && cause.name === 'AbortError') throw cause;
+      const address = URL.canParse(this.host) ? new URL(this.host).origin : 'the configured server';
+      throw new Error(`Could not reach Ollama at ${address}. Start it with ollama serve or check the server address.`, { cause });
+    }
     if (signal?.aborted) {
       void response.body?.cancel(signal.reason).catch(() => {});
       signal.throwIfAborted();

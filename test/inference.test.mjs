@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { generateParts, inspectGGUF, loadModel } from '../dist/index.js';
+import { generate, generateParts, inspectGGUF, loadModel } from '../dist/index.js';
 import { loadWeights } from '../dist/engine/gguf.js';
 import { attention, projectRows } from '../dist/engine/math.js';
 import { decode } from '../dist/engine/weights.js';
@@ -20,6 +20,41 @@ async function contextualModel(t) {
   writeFileSync(file, data);
   return () => loadModel(file);
 }
+
+test('interleaved generators retain their own token history and scores', async (t) => {
+  const fresh = await contextualModel(t);
+  const model = fresh();
+  const options = { temperature: 0, num_predict: 8 };
+  const parts = (m, prompt, check) => generateParts(m, prompt, options, { logprobs: true }, check);
+  for (const prompts of [['alpha', 'beta'], ['beta', 'alpha']]) {
+    const expected = prompts.map((p) => [...parts(fresh(), p)]);
+    const streams = prompts.map((p) => parts(model, p));
+    const actual = [[], []];
+    for (let i = 0; i < Math.max(...expected.map((x) => x.length)); i++) {
+      for (const [j, stream] of streams.entries()) {
+        const step = stream.next();
+        if (!step.done) actual[j].push(step.value);
+      }
+    }
+    assert.deepEqual(actual, expected);
+    for (const stream of streams) assert.equal(stream.next().done, true);
+  }
+  const expected = [...parts(fresh(), 'alpha')];
+  assert.ok(expected.length > 1);
+  const survivor = parts(model, 'alpha');
+  assert.deepEqual(survivor.next().value, expected[0]);
+  const early = generate(model, 'beta', options);
+  early.next();
+  early.return();
+  let cancel = false;
+  const aborted = parts(model, 'beta', () => { if (cancel) throw Error('cancelled'); });
+  aborted.next();
+  cancel = true;
+  assert.throws(() => aborted.next(), /cancelled/);
+  model.embed([2, 4, 6]);
+  assert.deepEqual([...survivor], expected.slice(1));
+  assert.deepEqual([...parts(model, 'alpha')], expected);
+});
 
 test('retries copy raw scores and resume at the first changed token', async (t) => {
   const fresh = await contextualModel(t);

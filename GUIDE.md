@@ -15,6 +15,11 @@ a single reply. Use `--raw` to supply the complete prompt.
 | `all-minilm` | 46 MB | 90 MB | 384-dimensional text embeddings |
 
 Allow extra memory for the tokenizer, temporary buffers, and attention cache.
+With a model from `loadModel`, each active `generate` or `generateParts`
+iterator keeps its own attention cache and token history. All iterators share
+the weights. End a partial iteration with `break` or `return()`. The model
+retains one idle generation context for prompt reuse. For manual scoring, use
+`model.createContext()` for each independent sequence of `logits` and `next` calls.
 The default `packed` mode keeps quantized matrices compressed between projections.
 `loadModel(path, undefined, 4).weightBytes` reports storage for the model tensors.
 For faster repeated decoding on machines with more memory, use
