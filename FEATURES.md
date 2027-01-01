@@ -36,7 +36,7 @@ nanosecond durations. The OpenAI-compatible routes default to JSON.
   attention, rotary positions, RMS normalization, SwiGLU, tied or independent
   output weights, and optional query/key normalization. Chat uses ChatML or
   Llama 3 headers selected from the vocabulary. Raw generation accepts
-  a complete prompt. Qwen3 and Llama 3 header support are experimental.
+  a complete prompt. Try the preview support for Qwen3 and Llama 3 headers.
 - BERT with uncased WordPiece, learned positions, bidirectional attention,
   GELU, mean pooling, and L2 normalization. Decoder embeddings use the last
   normalized hidden state. Use `dimensions` for a renormalized prefix.
@@ -74,7 +74,7 @@ between tokens. A complete document ends generation. With a format set,
 the grammar controls stopping in place of text stop strings. If the output
 budget runs out mid-document, the API returns an error and honors the request's
 `keep_alive`. Retry with a larger `num_predict` or `num_ctx` to reuse the
-resident model. Set `keep_alive: 0` to release it even on an incomplete reply.
+resident model. Set `keep_alive: 0` to release it even when a reply ends early.
 For streaming, wait for the final success record before parsing the assembled text.
 
 | Schema feature | Supported form |
@@ -94,7 +94,7 @@ An `enum` or `const` narrows the combined choices of a type list, `anyOf`, or
 local `$ref`. For example, `{"type":["string","null"],"enum":["Paris"]}`
 allows only `"Paris"`. Include `null` in the enum to allow it as a result.
 Object keys can appear in any order when comparing values. Array order matters.
-An empty intersection fails before generation.
+Generation starts once the intersection contains at least one choice. The validator reports an empty intersection up front.
 
 Run `npm run build && node scripts/benchmark-grammar.mjs` to measure schema
 compilation and byte matching on a CPU without loading model weights.
