@@ -85,6 +85,13 @@ async function inference(
     chat = path === '/api/chat' || path === '/v1/chat/completions';
   const legacy = path === '/api/embeddings',
     embed = legacy || path === '/api/embed' || path === '/v1/embeddings';
+  // OpenAI clients often serialize unset optional fields as null.
+  if (open) {
+    for (const key of ['stream', 'n', 'temperature', 'top_p', 'seed', 'frequency_penalty', 'presence_penalty',
+      'max_tokens', 'max_completion_tokens', 'parallel_tool_calls', 'tools', 'tool_choice', 'dimensions', 'encoding_format']) {
+      if (body[key] === null) delete body[key];
+    }
+  }
   const stream = !embed && bool(body.stream, !open);
   for (const key of ['images', 'suffix', 'template', 'context', 'think']) {
     if (body[key] !== undefined && body[key] !== false && body[key] !== null && body[key] !== '')
@@ -374,7 +381,20 @@ export async function startServer(config: ServerOptions = {}) {
       return inference(path, body, await store.get(name), runtime, res, signal);
     throw new HttpError(404, 'Unknown endpoint');
   }
-  const server = createServer((req, res) => {
+  const server = createServer({ requestTimeout: 0, headersTimeout: 60_000 }, (req, res) => {
+    // Large model transfers may take hours. Limit inactivity instead of total upload time.
+    if (req.method === 'POST' && req.url?.startsWith('/api/blobs/')) {
+      req.setTimeout(300_000);
+      req.once('end', () => req.socket.setTimeout(0));
+    } else {
+      const deadline = setTimeout(() => {
+        if (!req.complete) {
+          if (!res.headersSent) res.writeHead(408, { connection: 'close' });
+          res.end();
+        }
+      }, 300_000).unref();
+      req.once('close', () => clearTimeout(deadline));
+    }
     const controller = new AbortController();
     controllers.add(controller);
     res.once('close', () => {

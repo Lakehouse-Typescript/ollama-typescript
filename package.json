@@ -57,6 +57,7 @@
     "GUIDE.md"
   ],
   "scripts": {
+    "cli": "node dist/cli.js",
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc --noEmit",
     "start": "node dist/cli.js serve",

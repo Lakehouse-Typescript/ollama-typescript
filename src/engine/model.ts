@@ -75,6 +75,11 @@ export function loadModel(path: string, maxBytes = 4 * 1024 ** 3, threads = 1, o
   const context = num('context_length'),
     eps = num(bert ? 'attention.layer_norm_epsilon' : 'attention.layer_norm_rms_epsilon', 1e-5);
   const base = num('rope.freq_base', 10000);
+  const pooling = num('pooling_type', 1);
+  if (bert && ![1, 2, 3].includes(pooling)) throw Error('Unsupported BERT pooling type ' + pooling);
+  const scaling = m[arch + '.rope.scaling.type'];
+  const factor = scaling === 'linear' ? num('rope.scaling.factor') : 1;
+  if (!Number.isFinite(factor) || factor <= 0) throw Error('Invalid linear RoPE scaling factor');
   if (
     ![dim, ff, layers, heads, kvHeads, size, context].every((x) => Number.isSafeInteger(x) && x > 0) ||
     layers > 512 ||
@@ -218,6 +223,8 @@ export function loadModel(path: string, maxBytes = 4 * 1024 ** 3, threads = 1, o
       hidden = mid.map((x, i) => b.after(residual(x, down[i])));
     }
     return ranges.map(({ start, end }) => {
+      if (pooling === 2) return normalize(hidden[start]);
+      if (pooling === 3) return normalize(hidden[end - 1]);
       const pooled = new Float32Array(dim);
       for (let i = start; i < end; i++) residual(pooled, hidden[i]);
       return normalize(pooled);
@@ -238,7 +245,7 @@ export function loadModel(path: string, maxBytes = 4 * 1024 ** 3, threads = 1, o
       const pos = history.length;
       if (pos + ids.length > maxContext) throw Error('Context full');
       const hidden = ids.map(row);
-      const angles = ids.map((_, i) => rotation(size, pos + i, base, factors));
+      const angles = ids.map((_, i) => rotation(size, (pos + i) / factor, base, factors));
       // A full group uses a different dot-product order from a tail token.
       const finalGroup = ids.length % 4 === 0 ? 4 : 1;
       const finalStart = needOutput ? ids.length - finalGroup : ids.length;

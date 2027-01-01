@@ -22,7 +22,7 @@ function align(b) {
 
 // A one-layer transformer with a dominant output row. Zero projections make
 // the residual path deterministic. The default preferred token is "a".
-export function fixture(arch = 'llama', context = 128, preferred = 'a', rows = {}) {
+export function fixture(arch = 'llama', context = 128, preferred = 'a', rows = {}, options = {}) {
   let n = 256;
   const tokens = Array.from({ length: 256 }, (_, i) =>
     String.fromCharCode((i >= 33 && i <= 126) || (i >= 161 && i <= 172) || i >= 174 ? i : n++),
@@ -41,6 +41,7 @@ export function fixture(arch = 'llama', context = 128, preferred = 'a', rows = {
     'tokenizer.ggml.merges': [],
     'tokenizer.ggml.token_type': tokens.map((_, i) => (i >= 256 ? 3 : 1)),
     'tokenizer.ggml.eos_token_id': 257,
+    ...options.metadata,
   };
   const metadata = Object.entries(fields).flatMap(([k, v]) => {
     if (Array.isArray(v))
@@ -58,9 +59,11 @@ export function fixture(arch = 'llama', context = 128, preferred = 'a', rows = {
   let offset = 0;
   function tensor(name, shape, fill) {
     tensors.push(
-      Buffer.concat([str(name + '.weight'), u32(shape.length), ...shape.map(u64), u32(0), u64(offset)]),
+      Buffer.concat([str(name.endsWith('.bias') ? name : name + '.weight'), u32(shape.length), ...shape.map(u64), u32(0), u64(offset)]),
     );
     const values = new Float32Array(shape.reduce((a, b) => a * b)).fill(fill);
+    if (options.attention && /^blk[.]0[.]attn_(q|k|v|output)$/.test(name))
+      for (let i = 0; i < 4; i++) values[i * 5] = 1;
     if (name === 'token_embd')
       for (const [id, row] of Object.entries(rows)) values.set(row, Number(id) * 4);
     if (name === 'output')
@@ -68,6 +71,14 @@ export function fixture(arch = 'llama', context = 128, preferred = 'a', rows = {
     const buf = align(Buffer.from(values.buffer));
     payload.push(buf);
     offset += buf.length;
+  }
+  if (arch === 'bert') {
+    tensor('position_embd', [4, context], 0);
+    tensor('token_types', [4, 2], 0);
+    for (const name of ['token_embd_norm', 'blk.0.attn_output_norm', 'blk.0.layer_output_norm']) {
+      tensor(name, [4], 1);
+      tensor(name + '.bias', [4], 0);
+    }
   }
   tensor('token_embd', [4, tokens.length], 1);
   tensor('output', [4, tokens.length], 0);

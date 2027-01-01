@@ -224,13 +224,18 @@ export class Tokenizer {
 
   private wordPiece(text: string) {
     const ids: number[] = [];
-    const normalized = text.toLowerCase().normalize('NFD').replace(/\p{M}/gu, '');
-    for (const [word] of normalized.matchAll(
-      /[\p{Script=Han}\p{P}\p{S}]|[^\s\p{P}\p{S}\p{Script=Han}\p{C}]+/gu,
-    )) {
+    // BERT isolates ASCII punctuation and Unicode punctuation, but keeps symbols like € in words.
+    const normalized = text.replace(/[\t\n\r]/g, ' ').replace(/[\p{C}\uFFFD]/gu, '')
+      .toLowerCase().normalize('NFD').replace(/\p{Mn}/gu, '')
+      .replace(/([\p{Script=Han}\p{P}\x21-\x2f\x3a-\x40\x5b-\x60\x7b-\x7e])/gu, ' $1 ');
+    for (const [word] of normalized.matchAll(/\S+/gu)) {
+      if (Array.from(word).length > 100) {
+        ids.push(this.unknown);
+        continue;
+      }
       const start = ids.length;
       for (let i = 0; i < word.length;) {
-        let end = Math.min(word.length, i + 100),
+        let end = word.length,
           id;
         while (end > i) {
           id = this.ids.get((i ? '' : '▁') + word.slice(i, end));

@@ -1,6 +1,8 @@
 # Ollama models, inference and serving
 
-[Quick start](README.md) · [Models and memory](#models-and-memory) · [Stream a reply](#stream-a-reply) · [Generate structured JSON](#generate-structured-json) · [Request a function call](#request-a-function-call) · [Compute embeddings](#compute-embeddings) · [Create a model](#create-a-model)
+[Project overview](README.md) · [Quick start](README.md#quick-start) · [CLI](README.md#command-line) · [Features](FEATURES.md)
+
+[Models and memory](#models-and-memory) · [Stream a reply](#stream-a-reply) · [Generate structured JSON](#generate-structured-json) · [Request a function call](#request-a-function-call) · [Compute embeddings](#compute-embeddings) · [Create a model](#create-a-model)
 
 ## Models and memory
 

@@ -35,7 +35,7 @@ Generation flags: --raw, --temperature N, --seed N, --num-predict N, --num-ctx N
 
 Options:
   -h, --help  Show this help
-  --version   Print the package version
+  --version   Print the installed version
 
 Example:
   ${cliName} list --host http://127.0.0.1:11434`;
@@ -70,8 +70,9 @@ async function main() {
     return;
   }
   const host = v.host ?? process.env.OLLAMA_HOST ?? 'http://127.0.0.1:11434';
-  const url = new URL(host.includes('://') ? host : 'http://' + host);
-  if (!url.port && !/:(80|443)\/?$/.test(host)) url.port = '11434';
+  const explicitURL = host.includes('://');
+  const url = new URL(explicitURL ? host : 'http://' + host);
+  if ((!explicitURL || cmd === 'serve') && !url.port && !/:80(?:\/|$)/.test(host)) url.port = '11434';
   if (cmd === 'serve') {
     if (url.protocol !== 'http:') throw Error('The local server uses HTTP');
     const server = await startServer({
@@ -85,7 +86,7 @@ async function main() {
     process.once('SIGTERM', server.close);
     return;
   }
-  const client = new Ollama({ host: url.origin });
+  const client = new Ollama({ host: url.origin + url.pathname });
   if (cmd === 'version') {
     console.log((await client.version()).version);
     return;
@@ -193,11 +194,15 @@ async function main() {
   if (!process.stdin.isTTY) throw Error('Expected a prompt on stdin');
   const rl = createInterface({ input: process.stdin, output: process.stdout });
   try {
-    for (;;) {
-      const line = await rl.question('>>> ');
+    let closed = false;
+    rl.once('close', () => { closed = true; });
+    rl.setPrompt('>>> ');
+    rl.prompt();
+    for await (const line of rl) {
       if (line === '/bye' || line === '/exit') break;
       if (line === '/clear') messages.length = 0;
       else if (line.trim()) await ask(line);
+      if (!closed) rl.prompt();
     }
   } finally {
     rl.close();

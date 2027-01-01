@@ -6,7 +6,7 @@ Node.js 22.15+ · [`ollama-typescript` on npm](https://www.npmjs.com/package/oll
 
 ## Quick start
 
-Start the server and leave this terminal open.
+Check the local server version and send a prompt to `smollm2:135m`. Start the server in the first terminal and leave it open.
 
 ```sh
 npm install ollama-typescript
@@ -47,7 +47,7 @@ for await (const part of stream) {
 
 ## Command line
 
-Use `npx ollama --help` for options and `npx ollama --version` to check the installed version.
+Run `npx ollama --help` to see available options. Run `npx ollama --version` to check the installed version.
 
 With the server running, compare `npx ollama list` with `npx ollama ps`. The first shows available models and the second shows which ones are loaded. The [streaming example](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs/blob/main/docs/guides/independent-packages.md#stream-a-chat-response) exercises a multilingual reply.
 
@@ -55,7 +55,18 @@ With the server running, compare `npx ollama list` with `npx ollama ps`. The fir
 
 ## Install from source
 
-From the repository root, install this checkout in a temporary project. The last command prints the version of the installed `ollama` CLI.
+### Run the local CLI
+
+After `npm install` and `npm run build` in the repository root, use these commands to see the options and version for `ollama`.
+
+```sh
+npm run --silent cli -- --help
+npm run --silent cli -- --version
+```
+
+### Test the npm archive
+
+Pack the checkout and install the archive in a temporary project. The final command prints the version of `ollama` from that project.
 
 ```sh
 npm install

@@ -1,6 +1,8 @@
 # Ollama TypeScript compatibility
 
-[Quick start](README.md#quick-start) · [ollama-typescript](README.md)
+[Project overview](README.md) · [Quick start](README.md#quick-start) · [CLI](README.md#command-line) · [Guide](GUIDE.md)
+
+[HTTP routes](#http-routes) · [Engine](#engine) · [Structured replies](#structured-replies) · [Function calls](#function-calls) · [Token probabilities](#token-probabilities) · [Generation controls](#generation-controls) · [Runtime and storage](#runtime-and-storage)
 
 The implementation targets the [local Ollama HTTP API](https://docs.ollama.com/api/introduction).
 The tables below list supported requests and model formats. The three models in the
