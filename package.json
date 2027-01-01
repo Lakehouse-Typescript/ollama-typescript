@@ -1,6 +1,6 @@
 {
   "name": "ollama-typescript",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Run GGUF language models and generate embeddings on a CPU with a TypeScript inference engine for Node.js.",
   "license": "Apache-2.0",
   "repository": {
