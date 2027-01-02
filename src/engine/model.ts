@@ -3,50 +3,12 @@ import { allocateWeights, rowOf, type Matrix, type MatrixPart } from './weights.
 import { attention, norm, normalize, residual, selectedLogits, type Vector } from './math.js';
 import { createProjector, encoderBatchSize, stagingElements, validateThreads } from './parallel.js';
 import { Tokenizer } from './tokenizer.js';
+import { rotation, rotary, attentionNames, feedForwardNames, projectionGroups } from './rotary.js';
 
 function startsWith(history: number[], ids: number[]) {
   if (history.length < ids.length) return false;
   for (let i = 0; i < ids.length; i++) if (history[i] !== ids[i]) return false;
   return true;
-}
-
-function rotation(size: number, pos: number, base: number, factors?: Vector) {
-  // Every layer uses the same angles for this position. Retain double
-  // precision until the rotated query and key are stored as float32.
-  const angles = new Float64Array(size);
-  for (let i = 0; i < size / 2; i++) {
-    const angle = (pos * base ** ((-2 * i) / size)) / (factors?.[i] ?? 1);
-    angles[2 * i] = Math.cos(angle);
-    angles[2 * i + 1] = Math.sin(angle);
-  }
-  return angles;
-}
-
-function rotary(x: Vector, angles: Float64Array, interleaved: boolean) {
-  const size = angles.length,
-    delta = interleaved ? 1 : size / 2;
-  for (let i = 0; i < size / 2; i++) {
-    const cos = angles[2 * i],
-      sin = angles[2 * i + 1];
-    for (let j = interleaved ? 2 * i : i; j < x.length; j += size) {
-      const a = x[j],
-        b = x[j + delta];
-      x[j] = a * cos - b * sin;
-      x[j + delta] = a * sin + b * cos;
-    }
-  }
-}
-
-const attentionNames = ['attn_q', 'attn_k', 'attn_v'];
-const feedForwardNames = ['ffn_up', 'ffn_gate'];
-
-function* projectionGroups(names: IterableIterator<string>) {
-  for (const name of names) {
-    const match = /^(blk\.\d+\.)(attn_q|ffn_gate)\.weight$/.exec(name);
-    if (!match) continue;
-    const parts = match[2] === 'attn_q' ? attentionNames : feedForwardNames;
-    yield parts.map((part) => match[1] + part + '.weight');
-  }
 }
 
 export function loadModel(path: string, maxBytes = 4 * 1024 ** 3, threads = 1, options: { quantized?: 'packed' | 'float32' } = {}) {

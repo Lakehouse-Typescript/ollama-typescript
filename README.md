@@ -1,4 +1,4 @@
-# Ollama TypeScript
+# Ollama TypeScript - Run GGUF models locally for chat and embeddings
 
 Run a GGUF language model locally on your CPU. Chat from the command line or stream replies to a TypeScript client. The Node.js server also handles structured JSON, function calls and text embeddings.
 
