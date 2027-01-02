@@ -25,7 +25,7 @@ export class OllamaError extends Error {
 }
 export interface ClientConfig {
   host?: string;
-  headers?: HeadersInit;
+  headers?: NonNullable<RequestInit['headers']>;
   fetch?: typeof fetch;
 }
 type Streaming<T> = T & { stream: true };
